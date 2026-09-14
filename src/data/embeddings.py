@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Protocol
 
@@ -100,7 +101,10 @@ def embed_news(news: pd.DataFrame, out_dir: Path, encoder: Encoder, batch_size: 
             "p_pos": block_probs[:, 0], "p_neg": block_probs[:, 1], "p_neu": block_probs[:, 2],
         }).to_parquet(probs_dir / f"block_{block_start:09d}.parquet", index=False)
         progress = {"next": block_end, "n": n}
-        progress_path.write_text(json.dumps(progress), encoding="utf-8")
+        # Escritura atómica de progress.json: temp file + os.replace() para evitar corrupción en caso de corte
+        tmp_path = progress_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(progress), encoding="utf-8")
+        os.replace(str(tmp_path), str(progress_path))
         log.info("Bloque %d-%d completado (%.1f%%)", block_start, block_end, 100 * block_end / n)
 
     blocks = sorted(probs_dir.glob("block_*.parquet"))
