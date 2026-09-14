@@ -1,0 +1,76 @@
+"""Bundle de datos: sintético en memoria (modo smoke) o real desde data_root.
+
+El bundle sintético genera un paseo aleatorio OHLCV sobre una rejilla NYSE
+real, artículos con timestamps uniformes (20 % a medianoche UTC, hora
+desconocida), probabilidades Dirichlet y embeddings normales fp16. Permite
+ejecutar el pipeline completo en CPU en menos de un minuto.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+
+from src.config import DataPaths
+from src.data.alignment import align_news
+from src.data.calendar import build_rth_grid
+from src.data.embeddings import load_embeddings
+
+
+@dataclass
+class DataBundle:
+    ohlcv: pd.DataFrame
+    aligned: pd.DataFrame
+    probs: pd.DataFrame
+    emb: np.ndarray
+    bar_label: str = "unknown"
+
+
+def make_synthetic_ohlcv(grid: pd.DataFrame, seed: int = 0, vol: float = 0.002) -> pd.DataFrame:
+    """Paseo aleatorio en log-precio sobre la rejilla, con el esquema de processed/qqq_30min.parquet."""
+    rng = np.random.default_rng(seed)
+    n = len(grid)
+    log_close = np.log(300.0) + np.cumsum(rng.normal(0.0, vol, n))
+    close = np.exp(log_close)
+    open_ = np.concatenate([[close[0]], close[:-1]]) * np.exp(rng.normal(0, vol / 4, n))
+    spread = np.abs(rng.normal(0, vol, n)) * close
+    high = np.maximum(open_, close) + spread
+    low = np.minimum(open_, close) - spread
+    volume = rng.lognormal(mean=13.0, sigma=0.4, size=n).astype("int64")
+    df = grid.copy()
+    df["open"], df["high"], df["low"], df["close"], df["volume"] = open_, high, low, close, volume
+    df["imputed"] = False
+    return df
+
+
+def make_synthetic_bundle(n_bars: int, n_articles: int, start: str, seed: int = 0, d_emb: int = 768) -> DataBundle:
+    rng = np.random.default_rng(seed)
+    end = (pd.Timestamp(start) + pd.Timedelta(days=int(n_bars / 13 * 1.6) + 10)).strftime("%Y-%m-%d")
+    grid = build_rth_grid(start, end).head(n_bars).reset_index(drop=True)
+    if len(grid) < n_bars:
+        raise ValueError("Rango de fechas insuficiente para n_bars")
+    ohlcv = make_synthetic_ohlcv(grid, seed=seed)
+    t0 = grid["ts_close"].iloc[0].tz_convert("UTC") - pd.Timedelta(days=1)
+    t1 = grid["ts_close"].iloc[-1].tz_convert("UTC")
+    ts = t0 + pd.to_timedelta(rng.uniform(0, (t1 - t0).total_seconds(), n_articles), unit="s")
+    ts = pd.Series(ts).dt.floor("s")
+    midnight = rng.uniform(size=n_articles) < 0.2
+    ts = ts.where(~midnight, ts.dt.floor("D"))
+    news = pd.DataFrame({"article_id": np.arange(n_articles), "ts_utc": ts, "time_known": (~midnight).astype("int8")})
+    aligned = align_news(news, grid)
+    probs_raw = rng.dirichlet(np.ones(3), size=n_articles).astype(np.float32)
+    probs = pd.DataFrame({"article_id": np.arange(n_articles), "p_pos": probs_raw[:, 0], "p_neg": probs_raw[:, 1], "p_neu": probs_raw[:, 2]})
+    emb = rng.normal(size=(n_articles, d_emb)).astype(np.float16)
+    return DataBundle(ohlcv=ohlcv, aligned=aligned, probs=probs, emb=emb, bar_label="synthetic")
+
+
+def load_real_bundle(paths: DataPaths) -> DataBundle:
+    ohlcv = pd.read_parquet(paths.processed_ohlcv)
+    aligned = pd.read_parquet(paths.news_aligned)
+    probs = pd.read_parquet(paths.emb_probs)
+    emb = load_embeddings(paths.emb_cls)
+    meta = paths.processed_ohlcv.with_suffix(".meta.json")
+    bar_label = json.loads(meta.read_text(encoding="utf-8")).get("bar_label", "unknown") if meta.exists() else "unknown"
+    return DataBundle(ohlcv=ohlcv, aligned=aligned, probs=probs, emb=emb, bar_label=bar_label)
