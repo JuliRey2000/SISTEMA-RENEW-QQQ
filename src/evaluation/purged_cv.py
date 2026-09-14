@@ -30,10 +30,21 @@ class FoldSplit:
 
 
 def purged_walk_forward(n_samples: int, test_start_idx: int, n_folds: int, horizon: int, val_frac: float = 0.1) -> list[FoldSplit]:
+    """Generador de k pliegues walk-forward purgados con embargo.
+
+    Divide [test_start_idx, n_samples) en n_folds bloques disjuntos de test con
+    entrenamiento expansivo [0, train_end) donde train_end = test_idx[0] - 2H.
+    La validación interna es el último val_frac de [0, train_end) con purga de H.
+    """
     if test_start_idx <= 4 * horizon:
         raise ValueError(f"Historia insuficiente antes del test: {test_start_idx} <= 4H = {4 * horizon}")
     if test_start_idx >= n_samples:
         raise ValueError("test_start_idx debe ser menor que n_samples")
+    if not (0.0 <= val_frac < 1.0):
+        raise ValueError(f"val_frac debe estar en [0.0, 1.0), recibido {val_frac}")
+    if n_folds < 1:
+        raise ValueError(f"n_folds debe ser >= 1, recibido {n_folds}")
+
     edges = np.linspace(test_start_idx, n_samples, n_folds + 1).astype(int)
     folds: list[FoldSplit] = []
     for k in range(n_folds):
@@ -43,6 +54,13 @@ def purged_walk_forward(n_samples: int, test_start_idx: int, n_folds: int, horiz
         val_start = train_end - n_val
         train_idx = np.arange(0, max(val_start - horizon, 0))
         val_idx = np.arange(val_start, train_end)
+
+        # Validación post-hoc: asegurar que train e índices de validación no están vacíos cuando sea necesario
+        if len(train_idx) == 0:
+            raise ValueError(f"Pliegue {k}: train_idx vacío (train_end={train_end}, horizon={horizon})")
+        if val_frac > 0 and len(val_idx) == 0:
+            raise ValueError(f"Pliegue {k}: val_idx vacío con val_frac={val_frac} (train_end={train_end})")
+
         folds.append(FoldSplit(fold=k, train_idx=train_idx, val_idx=val_idx, test_idx=test_idx, horizon=horizon))
     return folds
 
