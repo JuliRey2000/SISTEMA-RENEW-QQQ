@@ -41,6 +41,11 @@ def test_hybrid_forward_backward():
     assert 0.0 < float(out["gate_mean"]) < 1.0
     out["pred"].sum().backward()
     assert count_parameters(model) > 0
+    # Verificar flujo de gradiente a través de todas las ramas
+    for name, sub in (("tft", model.tft), ("text", model.text), ("fusion", model.fusion), ("heads", model.heads)):
+        grads = [p.grad for p in sub.parameters() if p.grad is not None]
+        assert grads, f"sin gradiente en {name}"
+        assert all(torch.isfinite(g).all() for g in grads), f"gradiente no finito en {name}"
 
 
 def test_build_model_from_smoke_config():

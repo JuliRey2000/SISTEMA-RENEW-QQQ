@@ -24,8 +24,9 @@ class HybridModel(nn.Module):
         T, article_attn = self.text(text_emb, text_mask, text_known)
         fused, gate, cross_attn = self.fusion(H, T)
         pred = self.heads(fused[:, -1])
+        # gate_mean y gate_sample son solo diagnóstico; no participan en el flujo de gradiente
         return {
-            "pred": pred, "gate_mean": gate.mean(), "gate_sample": gate.mean(dim=(1, 2)),
+            "pred": pred, "gate_mean": gate.mean().detach(), "gate_sample": gate.mean(dim=(1, 2)).detach(),
             "vsn_weights": vsn_weights, "article_attn": article_attn, "cross_attn": cross_attn,
         }
 
