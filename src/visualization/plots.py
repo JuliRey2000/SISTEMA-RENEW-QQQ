@@ -63,7 +63,7 @@ def plot_vsn_importance(names: list[str], weights: np.ndarray) -> Figure:
     return fig
 
 
-def plot_gate_over_time(gate_values: np.ndarray, title: str = "media de la compuerta de texto") -> Figure:
+def plot_gate_over_time(gate_values: np.ndarray, title: str = "") -> Figure:
     """Gráfico de serie temporal: valores de la compuerta de texto."""
     fig, ax = plt.subplots(figsize=(8, 3))
     ax.plot(np.asarray(gate_values), linewidth=0.8)
