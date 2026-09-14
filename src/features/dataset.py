@@ -73,6 +73,14 @@ class SyntheticBank:
 
 
 class HybridDataset(Dataset):
+    """Dataset multimodal híbrido con inyección sintética.
+
+    Cada muestra contiene una ventana numérica de lookback velas [t-L+1, t]
+    y embeddings de texto de las últimas M velas (text_window). Las posiciones
+    deben derivarse de valid_positions() con el mismo lookback, garantizando
+    que cada posición deja una ventana completa de lookback y text_window atrás.
+    Las muestras sintéticas heredan los tensores de texto de su ancla real.
+    """
     def __init__(self, x_num, y, positions, art_idx, art_known, emb, lookback: int, text_window: int, synthetic: SyntheticBank | None = None):
         if text_window > lookback:
             raise ValueError("text_window no puede superar lookback")
@@ -86,6 +94,19 @@ class HybridDataset(Dataset):
         self.n_syn = 0 if synthetic is None else len(synthetic.y)
         self.d_emb = emb.shape[1]
         self.k_max = art_idx.shape[2]
+
+        # Validar que cada posición deja ventana completa de lookback y texto
+        min_pos = max(lookback, text_window) - 1
+        if len(self.positions) > 0:
+            if self.positions.min() < min_pos:
+                raise ValueError(f"posición mínima {self.positions.min()} requiere >= {min_pos}")
+            if self.positions.max() >= len(self.x_num):
+                raise ValueError(f"posición máxima {self.positions.max()} fuera de rango [0, {len(self.x_num) - 1}]")
+        if synthetic is not None and len(synthetic.anchor_pos) > 0:
+            if synthetic.anchor_pos.min() < min_pos:
+                raise ValueError(f"anclaje sintético mínimo {synthetic.anchor_pos.min()} requiere >= {min_pos}")
+            if synthetic.anchor_pos.max() >= len(self.x_num):
+                raise ValueError(f"anclaje sintético máximo {synthetic.anchor_pos.max()} fuera de rango [0, {len(self.x_num) - 1}]")
 
     def __len__(self) -> int:
         return self.n_real + self.n_syn

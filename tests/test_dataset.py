@@ -1,6 +1,7 @@
 """Tests del índice de artículos, del dataset multimodal y del sampler con inyección."""
 import numpy as np
 import pandas as pd
+import pytest
 import torch
 
 from src.features.dataset import (
@@ -78,3 +79,29 @@ def test_mixed_batch_sampler_mixes_fixed_ratio():
     assert list(iter(sampler))[0] != batches[0]
     pure = MixedBatchSampler(n_real=25, n_syn=0, batch_size=10, rho=0.2, seed=0)
     assert [len(b) for b in pure] == [10, 10, 5]
+
+
+def test_dataset_rejects_positions_without_full_window(grid_2021q1):
+    ts = grid_2021q1["ts_close"].head(60)
+    rng = np.random.default_rng(0)
+    emb = rng.normal(size=(5, 6)).astype(np.float16)
+    art_idx, art_known = build_article_index(make_aligned(ts), ts, k_in=1, k_off=2)
+    x = rng.normal(size=(60, 3)).astype(np.float32)
+    y = rng.normal(size=(60, 2)).astype(np.float32)
+
+    # Posición 8 requiere al menos 9 (min_pos = max(10, 4) - 1)
+    with pytest.raises(ValueError, match="posición mínima"):
+        HybridDataset(x, y, np.array([8]), art_idx, art_known, emb, lookback=10, text_window=4)
+
+    # Posición 60 fuera de rango
+    with pytest.raises(ValueError, match="posición máxima.*fuera de rango"):
+        HybridDataset(x, y, np.array([60]), art_idx, art_known, emb, lookback=10, text_window=4)
+
+    # Anclaje sintético con posición inválida
+    with pytest.raises(ValueError, match="anclaje sintético mínimo"):
+        bank = SyntheticBank(x_num=np.zeros((2, 10, 3), np.float32), y=np.ones((2, 2), np.float32), anchor_pos=np.array([5]))
+        HybridDataset(x, y, np.array([14, 20, 30]), art_idx, art_known, emb, lookback=10, text_window=4, synthetic=bank)
+
+    # Posición 9 debería funcionar
+    ds = HybridDataset(x, y, np.array([9]), art_idx, art_known, emb, lookback=10, text_window=4)
+    assert ds[0]["x_num"].shape == (10, 3)
