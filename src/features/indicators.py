@@ -39,7 +39,13 @@ def compute_indicators(ohlcv: pd.DataFrame) -> pd.DataFrame:
     loss = (-delta).clip(lower=0.0)
     avg_gain = gain.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
     avg_loss = loss.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
-    out["rsi_14"] = 100.0 - 100.0 / (1.0 + avg_gain / avg_loss.replace(0.0, np.nan))
+    # Casos especiales: avg_loss==0 → RSI=100; ambas==0 → RSI=50
+    rsi_14 = np.where(
+        avg_loss == 0.0,
+        np.where(avg_gain == 0.0, 50.0, 100.0),
+        100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+    )
+    out["rsi_14"] = rsi_14
 
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()

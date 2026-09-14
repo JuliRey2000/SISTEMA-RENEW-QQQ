@@ -31,3 +31,15 @@ def make_synthetic_ohlcv(grid: pd.DataFrame, seed: int = 0, vol: float = 0.002) 
 @pytest.fixture
 def synthetic_ohlcv(grid_2021q1) -> pd.DataFrame:
     return make_synthetic_ohlcv(grid_2021q1)
+
+
+@pytest.fixture(scope="session")
+def grid_early_close() -> pd.DataFrame:
+    """Rejilla 2023-11-20 a 2023-11-30 que contiene sesión con cierre anticipado (2023-11-24)."""
+    return build_rth_grid("2023-11-20", "2023-11-30")
+
+
+@pytest.fixture
+def synthetic_ohlcv_early_close(grid_early_close) -> pd.DataFrame:
+    """OHLCV sintético sobre rejilla con sesión de cierre anticipado (7 barras)."""
+    return make_synthetic_ohlcv(grid_early_close, seed=1)
