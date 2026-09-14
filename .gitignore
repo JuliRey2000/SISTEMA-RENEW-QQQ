@@ -25,3 +25,6 @@ mlruns/
 # Sistema
 .DS_Store
 Thumbs.db
+
+# Workspace del proceso SDD (scratch, no versionar)
+.superpowers/
