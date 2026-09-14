@@ -50,3 +50,63 @@ def test_text_branch_token_layout():
     T, alpha = branch(emb, mask, known)
     assert T.shape == (2, 6, 8) and T.dtype == torch.float32
     assert torch.isfinite(T).all()
+
+
+def test_text_branch_token_order_is_2m_plus_seg():
+    """Verifica que el token en posición 2m+seg corresponda al bucket (m, seg).
+
+    La agregación por atención es per-bucket y los embeddings de segmento/posición
+    se agregan por token, así que token 2m+seg depende únicamente del bucket (m, seg).
+    """
+    torch.manual_seed(42)
+    B, M, K, d_emb = 1, 3, 2, 8
+
+    # Crear entrada con embeddings distintivos aleatorios por bucket
+    emb = torch.zeros(B, M, 2, K, d_emb, dtype=torch.float16)
+    mask = torch.zeros(B, M, 2, K, dtype=torch.bool)
+    known = torch.ones(B, M, 2, K)
+
+    # Cada bucket (m, seg) tiene exactamente un artículo válido con vector aleatorio distintivo
+    for m in range(M):
+        for seg in range(2):
+            bucket_seed = m * 2 + seg + 100
+            torch.manual_seed(bucket_seed)
+            emb[0, m, seg, 0, :] = torch.randn(d_emb, dtype=torch.float16)
+            mask[0, m, seg, 0] = True
+
+    torch.manual_seed(42)  # Restaurar seed para inicialización de modelo
+
+    branch = TextBranch(d_emb=d_emb, d_model=16, text_window=M, d_att=4)
+    branch.eval()
+
+    with torch.no_grad():
+        T, _ = branch(emb, mask, known)
+
+        # Verificar token order: token 2m+seg debe venir del bucket (m, seg)
+        for m in range(M):
+            for seg in range(2):
+                # Referencia: entrada con solo bucket (m, seg)
+                emb_ref = torch.zeros_like(emb)
+                mask_ref = torch.zeros_like(mask)
+                bucket_seed = m * 2 + seg + 100
+                torch.manual_seed(bucket_seed)
+                emb_ref[0, m, seg, 0, :] = torch.randn(d_emb, dtype=torch.float16)
+                mask_ref[0, m, seg, 0] = True
+
+                T_ref, _ = branch(emb_ref, mask_ref, torch.ones_like(known))
+
+                # Token 2m+seg debe ser igual al token de referencia
+                token_idx = 2 * m + seg
+                torch.testing.assert_close(T[0, token_idx], T_ref[0, token_idx], atol=1e-5, rtol=1e-4)
+
+        # Verificar que tokens de buckets distintos difieren
+        for m1 in range(M):
+            for seg1 in range(2):
+                for m2 in range(M):
+                    for seg2 in range(2):
+                        if (m1, seg1) != (m2, seg2):
+                            idx1 = 2 * m1 + seg1
+                            idx2 = 2 * m2 + seg2
+                            # Verificar que no son allclose
+                            assert not torch.allclose(T[0, idx1], T[0, idx2], atol=1e-5, rtol=1e-4), \
+                                f"Token {idx1} (m={m1}, seg={seg1}) y {idx2} (m={m2}, seg={seg2}) no deberían ser allclose"
