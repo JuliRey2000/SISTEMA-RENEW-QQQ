@@ -1,0 +1,9 @@
+# Overrides para Google Colab Pro con Drive montado.
+data:
+  root: /content/drive/MyDrive/qqq_hybrid
+train:
+  batch_size: 64
+  amp: true
+  num_workers: 2
+mlflow:
+  tracking_uri: file:/content/drive/MyDrive/qqq_hybrid/mlruns

@@ -1,0 +1,152 @@
+"""Carga de configuración YAML con overrides por archivo y por línea de comandos.
+
+`configs/default.yaml` define todas las claves. Otros YAML de `configs/` son
+overrides parciales que se fusionan en profundidad sobre el default. Los
+overrides de CLI usan notación punto: `model.d_model=16`. El valor se parsea
+con YAML para conservar tipos (int, float, bool, listas).
+"""
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+class Config:
+    """Acceso por atributo a un diccionario anidado: `cfg.model.d_model`."""
+
+    def __init__(self, data: dict[str, Any]):
+        object.__setattr__(self, "_data", data)
+
+    def __getattr__(self, name: str) -> Any:
+        data = object.__getattribute__(self, "_data")
+        if name not in data:
+            raise AttributeError(f"Clave de configuración inexistente: {name}")
+        value = data[name]
+        return Config(value) if isinstance(value, dict) else value
+
+    def __getitem__(self, name: str) -> Any:
+        return getattr(self, name)
+
+    def __contains__(self, name: str) -> bool:
+        return name in object.__getattribute__(self, "_data")
+
+    def get(self, name: str, default: Any = None) -> Any:
+        return getattr(self, name) if name in self else default
+
+    def to_dict(self) -> dict[str, Any]:
+        return copy.deepcopy(object.__getattribute__(self, "_data"))
+
+    def to_flat_dict(self, prefix: str = "") -> dict[str, Any]:
+        """Aplana a claves con punto. Las listas se convierten a str para MLflow."""
+        flat: dict[str, Any] = {}
+        for key, value in object.__getattribute__(self, "_data").items():
+            full = f"{prefix}{key}"
+            if isinstance(value, dict):
+                flat.update(Config(value).to_flat_dict(prefix=f"{full}."))
+            elif isinstance(value, list):
+                flat[full] = str(value)
+            else:
+                flat[full] = value
+        return flat
+
+    def __repr__(self) -> str:
+        return f"Config({object.__getattribute__(self, '_data')!r})"
+
+
+def _deep_update(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Fusión en profundidad: los dicts se combinan, los escalares se reemplazan."""
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            base[key] = _deep_update(base[key], value)
+        else:
+            base[key] = value
+    return base
+
+
+def _parse_override(item: str) -> tuple[list[str], Any]:
+    if "=" not in item:
+        raise ValueError(f"Override inválido, se esperaba clave=valor: {item}")
+    key, raw = item.split("=", 1)
+    return key.strip().split("."), yaml.safe_load(raw.strip())
+
+
+def load_config(
+    path: str | Path,
+    overrides: list[str] | None = None,
+    base_path: str | Path = "configs/default.yaml",
+) -> Config:
+    """Carga default + YAML parcial + overrides CLI, en ese orden de precedencia."""
+    with open(base_path, encoding="utf-8") as fh:
+        data = yaml.safe_load(fh) or {}
+    if Path(path).resolve() != Path(base_path).resolve():
+        with open(path, encoding="utf-8") as fh:
+            data = _deep_update(data, yaml.safe_load(fh) or {})
+    for item in overrides or []:
+        keys, value = _parse_override(item)
+        node = data
+        for key in keys[:-1]:
+            node = node.setdefault(key, {})
+        node[keys[-1]] = value
+    return Config(data)
+
+
+@dataclass(frozen=True)
+class DataPaths:
+    """Rutas de todo lo persistente bajo `data.root` (Sección 3 de la spec)."""
+
+    root: Path
+
+    @property
+    def raw_dir(self) -> Path:
+        return self.root / "raw" / "qqq_30min"
+
+    @property
+    def processed_ohlcv(self) -> Path:
+        return self.root / "processed" / "qqq_30min.parquet"
+
+    @property
+    def news_ndx(self) -> Path:
+        return self.root / "processed" / "news_ndx.parquet"
+
+    @property
+    def news_aligned(self) -> Path:
+        return self.root / "processed" / "news_aligned.parquet"
+
+    @property
+    def emb_dir(self) -> Path:
+        return self.root / "embeddings"
+
+    @property
+    def emb_cls(self) -> Path:
+        return self.emb_dir / "cls_fp16.npy"
+
+    @property
+    def emb_probs(self) -> Path:
+        return self.emb_dir / "probs.parquet"
+
+    @property
+    def emb_progress(self) -> Path:
+        return self.emb_dir / "progress.json"
+
+    @property
+    def features_dir(self) -> Path:
+        return self.root / "features"
+
+    @property
+    def artifacts_dir(self) -> Path:
+        return self.root / "artifacts"
+
+    @property
+    def ffd_json(self) -> Path:
+        return self.artifacts_dir / "ffd.json"
+
+    def fold_dir(self, k: int) -> Path:
+        return self.artifacts_dir / f"fold{k}"
+
+
+def data_paths(cfg: Config) -> DataPaths:
+    return DataPaths(root=Path(cfg.data.root))

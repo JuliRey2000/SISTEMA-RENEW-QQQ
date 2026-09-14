@@ -1,0 +1,102 @@
+# Configuración por defecto. Cada clave está comentada. Los demás YAML de configs/
+# se aplican como overrides parciales sobre este archivo.
+
+data:
+  root: ./data                 # raíz de datos persistentes (Drive en Colab)
+  symbol: QQQ
+  interval: 30min
+  start: "2015-01-01"
+  end: "2023-12-31"
+  bar_minutes: 30
+  bar_label: auto              # auto | start | end: cómo etiqueta el proveedor la vela
+  request_sleep_s: 1.0         # espaciado entre llamadas a Alpha Vantage
+  synthetic: false             # true -> bundle sintético en memoria (modo smoke)
+  synthetic_n_bars: 3000
+  synthetic_n_articles: 500
+  synthetic_start: "2021-01-04"
+
+news:
+  hf_repo: Zihan1004/FNSPID
+  hf_file: Stock_news/nasdaq_exteral_data.csv
+  chunksize: 200000
+  max_chars: 1000              # título + resumen truncados antes de tokenizar
+  finbert_model: ProsusAI/finbert
+  max_tokens: 128
+  embed_batch_size: 256
+  block_size: 50000            # bloque de reanudación de embeddings
+  k_in: 8                      # artículos máximos por vela en horario
+  k_off: 32                    # artículos máximos por vela fuera de horario
+  text_window: 13              # M: velas con texto en cada muestra
+
+features:
+  ffd_tau: 1.0e-4
+  ffd_d_step: 0.05
+  ffd_pvalue: 0.05
+  mrmr_k: 20
+  always_include: [ret_1, tod_sin, tod_cos, dow_sin, dow_cos]
+  news_halflife: 13
+
+cv:
+  n_folds: 5
+  test_start: "2019-01-01"
+  horizon_long: 65             # H
+  lookback: 65                 # L
+  val_frac: 0.10
+
+model:
+  d_model: 64
+  n_heads: 4
+  dropout: 0.1
+  d_att_text: 128
+  d_emb: 768
+
+loss:
+  delta: 1.0
+  base_weights: [1.0, 1.0]
+  lambda_syn: 0.3
+
+gan:
+  enabled: true
+  resume: true
+  d_z: 32
+  hidden: 32
+  d_noise: 32
+  d_cond_proj: 64
+  n_vol_bins: 10
+  shock_bin: 9                 # decil superior de volatilidad
+  n_critic: 5
+  lambda_gp: 10.0
+  eta_supervised: 1.0
+  eta_moment: 0.1
+  epochs_ae: 20
+  epochs_sup: 20
+  epochs_joint: 50
+  batch_size: 128
+  lr: 1.0e-3
+  max_train_sequences: 8192
+  n_synthetic: 4096
+  rho: 0.15
+  disc_epochs: 5
+
+train:
+  seed: 42
+  batch_size: 32
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+  max_epochs: 30
+  warmup_epochs: 1
+  patience: 5
+  grad_clip: 1.0
+  amp: true
+  num_workers: 2
+  resume: true
+
+backtest:
+  tau: 0.5
+  cost_bps: 1.0
+  bars_per_year: 3276          # 13 * 252
+
+mlflow:
+  tracking_uri: file:./data/mlruns
+  experiment: qqq_hybrid
+  run_name: hybrid_cv

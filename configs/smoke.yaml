@@ -1,0 +1,42 @@
+# Overrides para el modo smoke: todo en CPU con datos sintéticos, < 1 minuto.
+data:
+  root: ./data/smoke
+  synthetic: true
+  synthetic_n_bars: 3000
+  synthetic_n_articles: 500
+  synthetic_start: "2021-01-04"
+news:
+  k_in: 4
+  k_off: 8
+  text_window: 5
+features:
+  mrmr_k: 6
+cv:
+  n_folds: 2
+  test_start: "2021-09-01"
+  lookback: 20
+model:
+  d_model: 8
+  n_heads: 2
+  d_att_text: 8
+gan:
+  d_z: 8
+  hidden: 8
+  d_noise: 8
+  d_cond_proj: 8
+  epochs_ae: 1
+  epochs_sup: 1
+  epochs_joint: 1
+  batch_size: 32
+  max_train_sequences: 256
+  n_synthetic: 64
+  disc_epochs: 1
+train:
+  batch_size: 16
+  max_epochs: 1
+  warmup_epochs: 0
+  amp: false
+  num_workers: 0
+mlflow:
+  tracking_uri: ./data/smoke/mlruns   # ruta simple (sin esquema file:) para que funcione igual en Windows y Linux
+  experiment: qqq_hybrid_smoke
