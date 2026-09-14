@@ -38,7 +38,10 @@ def test_two_targets_use_max_relevance():
     X, y = make_data()
     y2 = np.stack([y, X["x4"].to_numpy() + 0.1 * np.random.default_rng(1).normal(size=len(y))], axis=1)
     selected = mrmr_select(X, y2, k=3)
-    assert {"x1", "x3", "x4"} == set(selected)
+    # x4 entra por máxima relevancia sobre los targets
+    assert "x4" in selected and "x3" in selected
+    assert ("x1" in selected) != ("x2" in selected)  # x1 y x2 son casi intercambiables: entra exactamente una
+    assert len(selected) == 3
 
 
 def test_handles_nan_rows_and_constant_columns():
