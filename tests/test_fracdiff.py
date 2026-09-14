@@ -33,3 +33,13 @@ def test_search_returns_min_d_that_is_stationary():
     assert result.table.loc[result.table["d"] == 0.0, "pvalue"].iloc[0] > 0.05
     assert 0.0 < result.corr < 1.0
     assert adf_pvalue(np.diff(x)) < 0.01
+
+
+def test_search_tolerates_short_series():
+    # serie más corta que la ventana FFD con tau=1e-4 (ancho ~500 puntos)
+    # sin crash, devuelve un d finito, la tabla tiene NaNs para d pequeños
+    rng = np.random.default_rng(0)
+    x = np.cumsum(rng.normal(0, 1, 300))
+    result = search_min_d(x, d_step=0.1)  # tau=1e-4 por defecto
+    assert np.isfinite(result.d)
+    assert np.any(np.isnan(result.table["pvalue"]))  # al menos un d tiene pvalue NaN

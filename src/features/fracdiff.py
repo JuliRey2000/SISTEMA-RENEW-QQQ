@@ -22,6 +22,10 @@ import pandas as pd
 from statsmodels.tsa.stattools import adfuller
 
 
+# Mínimo de observaciones válidas para el test ADF
+MIN_ADF_OBS = 20
+
+
 def ffd_weights(d: float, tau: float = 1e-4, max_len: int = 10_000) -> np.ndarray:
     weights = [1.0]
     k = 1
@@ -70,12 +74,19 @@ def search_min_d(x, d_step: float = 0.05, tau: float = 1e-4, pvalue_threshold: f
     for d in grid:
         y = frac_diff_ffd(x, float(d), tau)
         mask = ~np.isnan(y)
+        # Si hay muy pocas observaciones, no evaluar ADF
+        if mask.sum() < MIN_ADF_OBS:
+            rows.append((float(d), float("nan"), float("nan")))
+            continue
         pvalue = adf_pvalue(y[mask])
         corr = float(np.corrcoef(x[mask], y[mask])[0, 1]) if mask.sum() > 2 else float("nan")
         rows.append((float(d), pvalue, corr))
         if chosen is None and pvalue < pvalue_threshold:
             chosen = (float(d), pvalue, corr)
     table = pd.DataFrame(rows, columns=["d", "pvalue", "corr"])
+    # Si no hay ningún d con p válido y chosen es None, la serie es demasiado corta
+    if chosen is None and np.all(np.isnan(table["pvalue"])):
+        raise ValueError("la serie es demasiado corta para evaluar ningún d de la rejilla")
     if chosen is None:
         chosen = rows[-1]
     return FFDSearchResult(d=chosen[0], pvalue=chosen[1], corr=chosen[2], table=table)
