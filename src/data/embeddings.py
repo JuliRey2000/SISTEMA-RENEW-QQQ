@@ -1,0 +1,127 @@
+"""Embeddings FinBERT congelados (Sección 6.4 de la spec).
+
+Para cada artículo se guarda el estado oculto `[CLS]` de la última capa
+(768 dims) en un memmap fp16 indexado por `article_id`, y el softmax de los
+logits de sentimiento en orden (positive, negative, neutral). La escritura es
+por bloques de `block_size` artículos con un `progress.json`, de modo que una
+sesión de Colab cortada se reanuda desde el último bloque completo.
+
+Uso: python -m src.data.embeddings --config configs/colab.yaml
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from pathlib import Path
+from typing import Protocol
+
+import numpy as np
+import pandas as pd
+
+from src.config import data_paths, load_config
+
+log = logging.getLogger(__name__)
+
+
+class Encoder(Protocol):
+    d_emb: int
+
+    def encode(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]: ...
+
+
+class FinBertEncoder:
+    """Envuelve ProsusAI/finbert. fp16 en GPU, fp32 en CPU."""
+
+    LABELS = ("positive", "negative", "neutral")
+
+    def __init__(self, model_name: str = "ProsusAI/finbert", device: str | None = None, max_tokens: int = 128):
+        import torch
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+        self.torch = torch
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.max_tokens = max_tokens
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+        dtype = torch.float16 if self.device == "cuda" else torch.float32
+        try:
+            model = AutoModelForSequenceClassification.from_pretrained(model_name, dtype=dtype)
+        except TypeError:  # transformers < 4.56 usa torch_dtype
+            model = AutoModelForSequenceClassification.from_pretrained(model_name, torch_dtype=dtype)
+        self.model = model.to(self.device).eval()
+        id2label = {int(k): str(v).lower() for k, v in self.model.config.id2label.items()}
+        label2id = {v: k for k, v in id2label.items()}
+        self.label_order = [label2id[name] for name in self.LABELS]
+        self.d_emb = int(self.model.config.hidden_size)
+
+    def encode(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
+        torch = self.torch
+        with torch.no_grad():
+            enc = self.tokenizer(texts, padding=True, truncation=True, max_length=self.max_tokens, return_tensors="pt").to(self.device)
+            out = self.model(**enc, output_hidden_states=True)
+            cls = out.hidden_states[-1][:, 0].float().cpu().numpy().astype(np.float16)
+            probs = torch.softmax(out.logits.float(), dim=-1)[:, self.label_order].cpu().numpy().astype(np.float32)
+        return cls, probs
+
+
+def load_embeddings(path: Path) -> np.memmap:
+    return np.load(path, mmap_mode="r")
+
+
+def embed_news(news: pd.DataFrame, out_dir: Path, encoder: Encoder, batch_size: int = 256, block_size: int = 50_000) -> Path:
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cls_path = out_dir / "cls_fp16.npy"
+    probs_dir = out_dir / "probs_blocks"
+    progress_path = out_dir / "progress.json"
+    n, d = len(news), int(encoder.d_emb)
+
+    progress = json.loads(progress_path.read_text(encoding="utf-8")) if progress_path.exists() else {"next": 0, "n": n}
+    if progress["n"] != n:
+        raise ValueError("El número de artículos cambió respecto al progreso guardado; borra el directorio de embeddings para reiniciar")
+    mode = "r+" if cls_path.exists() else "w+"
+    cls_mm = np.lib.format.open_memmap(cls_path, mode=mode, dtype=np.float16, shape=(n, d))
+    probs_dir.mkdir(exist_ok=True)
+
+    texts = news["text"].fillna("").astype(str).tolist()
+    ids = news["article_id"].to_numpy()
+    for block_start in range(int(progress["next"]), n, block_size):
+        block_end = min(block_start + block_size, n)
+        probs_rows = []
+        for i in range(block_start, block_end, batch_size):
+            j = min(i + batch_size, block_end)
+            cls, probs = encoder.encode(texts[i:j])
+            cls_mm[i:j] = cls
+            probs_rows.append(probs)
+        cls_mm.flush()
+        block_probs = np.concatenate(probs_rows)
+        pd.DataFrame({
+            "article_id": ids[block_start:block_end],
+            "p_pos": block_probs[:, 0], "p_neg": block_probs[:, 1], "p_neu": block_probs[:, 2],
+        }).to_parquet(probs_dir / f"block_{block_start:09d}.parquet", index=False)
+        progress = {"next": block_end, "n": n}
+        progress_path.write_text(json.dumps(progress), encoding="utf-8")
+        log.info("Bloque %d-%d completado (%.1f%%)", block_start, block_end, 100 * block_end / n)
+
+    blocks = sorted(probs_dir.glob("block_*.parquet"))
+    probs = pd.concat([pd.read_parquet(b) for b in blocks], ignore_index=True).sort_values("article_id").reset_index(drop=True)
+    probs.to_parquet(out_dir / "probs.parquet", index=False)
+    del cls_mm
+    return cls_path
+
+
+def main(argv: list[str] | None = None) -> Path:
+    parser = argparse.ArgumentParser(description="Calcula embeddings FinBERT de news_ndx.parquet")
+    parser.add_argument("--config", default="configs/default.yaml")
+    parser.add_argument("overrides", nargs="*")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO)
+    cfg = load_config(args.config, args.overrides)
+    paths = data_paths(cfg)
+    news = pd.read_parquet(paths.news_ndx, columns=["article_id", "text"])
+    encoder = FinBertEncoder(cfg.news.finbert_model, max_tokens=cfg.news.max_tokens)
+    return embed_news(news, paths.emb_dir, encoder, cfg.news.embed_batch_size, cfg.news.block_size)
+
+
+if __name__ == "__main__":
+    main()
