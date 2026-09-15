@@ -69,8 +69,7 @@ def test_train_one_fold_saves_checkpoint_and_logs(tmp_path, grid_2021q1):
 
 
 def test_train_one_fold_raises_when_validation_never_finite(tmp_path, grid_2021q1):
-    model, criterion, train_loader, val_loader, sampler, ckpt, _ = _build_training_data(tmp_path, grid_2021q1, y_nan_pos=(80, 0))
-    target_scaler = TargetScaler.fit(np.full((120, 2), np.nan))  # Esto hace que el inverse sea NaN
+    model, criterion, train_loader, val_loader, sampler, ckpt, target_scaler = _build_training_data(tmp_path, grid_2021q1, y_nan_pos=(80, 0))
     with pytest.raises(RuntimeError):
         train_one_fold(model, criterion, train_loader, val_loader, sampler, TrainCfg, "cpu", ckpt, lambda n, v, s: None, target_scaler)
     assert not ckpt.exists()
