@@ -6,6 +6,7 @@ checkpoint del mejor estado (modelo + parámetros de la pérdida).
 """
 from __future__ import annotations
 
+import logging
 import math
 from pathlib import Path
 from typing import Callable
@@ -18,6 +19,8 @@ from torch.utils.data import DataLoader
 
 from src.evaluation.metrics import metrics_by_horizon
 from src.features.targets import TargetScaler
+
+log = logging.getLogger(__name__)
 
 LogFn = Callable[[str, float, int], None]
 INPUT_KEYS = ("x_num", "text_emb", "text_mask", "text_known")
@@ -117,6 +120,7 @@ def train_one_fold(model, criterion, train_loader, val_loader, sampler, cfg_trai
     delta = float(getattr(criterion, "delta", 1.0))
 
     best, bad, history = float("inf"), 0, []
+    checkpoint_saved = False
     for epoch in range(cfg_train.max_epochs):
         if sampler is not None:
             sampler.set_epoch(epoch)
@@ -135,16 +139,30 @@ def train_one_fold(model, criterion, train_loader, val_loader, sampler, cfg_trai
             "uw_s_h1": float(criterion.log_vars[0].item()), "uw_s_h65": float(criterion.log_vars[1].item()),
             "lr": float(optimizer.param_groups[0]["lr"]),
         }
+        # Registrar métricas finitas y advertir sobre métricas no finitas
+        non_finite_names = []
         for name, value in record.items():
-            if name != "epoch" and np.isfinite(value):
-                log_metric(name, float(value), epoch)
+            if name != "epoch":
+                if np.isfinite(value):
+                    log_metric(name, float(value), epoch)
+                else:
+                    non_finite_names.append(name)
+        if non_finite_names:
+            log.warning(f"Época {epoch}: métricas no finitas: {', '.join(non_finite_names)}")
         history.append(record)
         if score < best:
             best, bad = score, 0
             save_checkpoint(model, criterion, ckpt_path, epoch, score)
+            checkpoint_saved = True
         else:
             bad += 1
             if bad >= cfg_train.patience:
                 break
+    if not checkpoint_saved:
+        scores = [h["val/score"] for h in history]
+        raise RuntimeError(
+            f"El entrenamiento divergió: ninguna época produjo una puntuación de validación finita. "
+            f"Puntuaciones por época: {scores}"
+        )
     load_checkpoint(model, criterion, ckpt_path, device)
     return history
