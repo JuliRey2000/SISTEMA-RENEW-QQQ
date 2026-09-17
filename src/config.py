@@ -88,8 +88,15 @@ def load_config(
     for item in overrides or []:
         keys, value = _parse_override(item)
         node = data
-        for key in keys[:-1]:
+        for depth, key in enumerate(keys[:-1]):
             node = node.setdefault(key, {})
+            # Descender sobre un escalar (p. ej. `model.d_model.foo=1`) daba un TypeError
+            # críptico al asignar; aquí se nombra la clave que corta el descenso.
+            if not isinstance(node, dict):
+                raise ValueError(
+                    f"Override inválido '{item}': la clave '{'.'.join(keys[: depth + 1])}' es un valor "
+                    f"escalar ({node!r}), no una sección, así que no se puede descender a '{keys[depth + 1]}'"
+                )
         node[keys[-1]] = value
     return Config(data)
 

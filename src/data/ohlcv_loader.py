@@ -20,6 +20,7 @@ from src.data.calendar import NY_TZ, build_rth_grid
 
 log = logging.getLogger(__name__)
 PRICE_COLS = ["open", "high", "low", "close"]
+BAR_LABELS = ("auto", "start", "end")
 
 
 def load_monthly_cache(raw_dir: Path) -> pd.DataFrame:
@@ -51,6 +52,11 @@ def normalize_ohlcv(
     max_missing_per_session: int = 3,
 ) -> tuple[pd.DataFrame, str]:
     """Alinea el crudo a la rejilla, imputa huecos y descarta velas fuera de rejilla."""
+    # Sin esta comprobación cualquier valor distinto de "auto" o "start" se comportaba como
+    # "end" en silencio, desplazando media hora todas las velas de un proveedor etiquetado al
+    # inicio (por ejemplo con una errata como "END" o "close").
+    if bar_label not in BAR_LABELS:
+        raise ValueError(f"bar_label debe ser uno de {BAR_LABELS}; se recibió: {bar_label!r}")
     df = raw.copy()
     df["timestamp"] = pd.to_datetime(df["timestamp"])  # naive, hora de Nueva York
     label = detect_bar_label(df["timestamp"]) if bar_label == "auto" else bar_label

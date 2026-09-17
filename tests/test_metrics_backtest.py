@@ -35,3 +35,13 @@ def test_costs_subtract_exactly():
     res = run_backtest(np.zeros(3), np.array([1.0, 1.0, 0.0]), cost_bps=10.0)
     np.testing.assert_allclose(res.turnover, [1.0, 0.0, 1.0])
     assert abs(res.equity[-1] - np.exp(-0.002)) < 1e-12
+
+
+def test_drawdown_recoge_la_caida_en_la_primera_barra():
+    # R34: la curva de capital empieza en exp(r_0), ya después de la primera barra, así que
+    # sin anteponer el capital inicial 1.0 el drawdown de la primera barra era invisible.
+    r = np.array([-0.05, 0.0, 0.0])
+    res = run_backtest(r, np.ones_like(r), cost_bps=0.0)
+    assert abs(res.metrics["max_drawdown"] - (np.exp(-0.05) - 1.0)) < 1e-12
+    assert abs(res.metrics["bh_max_drawdown"] - (np.exp(-0.05) - 1.0)) < 1e-12
+    assert len(res.equity) == len(r)  # la serie dibujada no cambia de longitud

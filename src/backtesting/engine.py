@@ -27,7 +27,13 @@ def _sharpe(returns: np.ndarray, bars_per_year: int) -> float:
 
 
 def _max_drawdown(equity: np.ndarray) -> float:
-    """Calcula el drawdown máximo relativo al pico previo."""
+    """Drawdown máximo relativo al pico previo, contando el capital inicial 1.0 como pico.
+
+    La serie `equity` empieza en `exp(r_0)`, ya después de la primera barra, así que por sí
+    sola no puede mostrar una caída desde el capital inicial. Se antepone 1.0 solo para este
+    cálculo; la serie que se devuelve y se dibuja no cambia de longitud.
+    """
+    equity = np.concatenate([[1.0], np.asarray(equity, dtype=float)])
     peak = np.maximum.accumulate(equity)
     return float(np.min(equity / peak - 1.0))
 

@@ -15,6 +15,16 @@ import numpy as np
 import pandas as pd
 from sklearn.feature_selection import f_regression
 
+# Una feature perfectamente correlacionada con el target tiene residuo cero, así que su
+# estadístico F es infinito; en coma flotante `f_regression` devuelve o bien +-inf o bien un
+# número enorme de signo negativo (cuando corr**2 sale ligeramente por encima de 1 y el
+# denominador 1 - corr**2 se vuelve negativo). Con `posinf=0.0` esa feature acababa con
+# relevancia cero, es decir la última del ranking justo cuando es la más relevante. Se
+# sustituye por un centinela finito y grande: queda por encima de cualquier F real sin
+# propagar infinitos al cociente relevancia / redundancia. El F es no negativo por
+# construcción, así que un valor negativo solo puede venir de esa degeneración numérica.
+F_STAT_SENTINEL = 1e12
+
 
 def mrmr_select(X: pd.DataFrame, y: np.ndarray, k: int, always_include: Sequence[str] = ()) -> list[str]:
     cols = list(X.columns)
@@ -29,7 +39,8 @@ def mrmr_select(X: pd.DataFrame, y: np.ndarray, k: int, always_include: Sequence
     for j in range(Y.shape[1]):
         with np.errstate(divide="ignore", invalid="ignore"):
             f_stat, _ = f_regression(Xv, Y[:, j])
-        relevance = np.maximum(relevance, np.nan_to_num(f_stat, nan=0.0, posinf=0.0))
+        f_stat = np.nan_to_num(np.asarray(f_stat, dtype=float), nan=0.0, posinf=F_STAT_SENTINEL, neginf=F_STAT_SENTINEL)
+        relevance = np.maximum(relevance, np.where(f_stat < 0.0, F_STAT_SENTINEL, f_stat))
     with np.errstate(divide="ignore", invalid="ignore"):
         corr = np.nan_to_num(np.abs(np.corrcoef(Xv, rowvar=False)), nan=0.0)
 

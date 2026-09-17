@@ -185,9 +185,12 @@ def train_timegan(model: TimeGAN, X: np.ndarray, C: np.ndarray, cfg: GanConfig, 
         total_d, total_g = 0.0, 0.0
         for x, c in batches():
             seq_len = x.size(1)
+            # El embedder no cambia durante el bucle del crítico (opt_d solo actualiza los
+            # parámetros del crítico), así que z_real se calcula una vez por lote.
+            with torch.no_grad():
+                z_real = model.embedder(x)
             for _ in range(cfg.n_critic):
                 with torch.no_grad():
-                    z_real = model.embedder(x)
                     z_fake = model.generate_latent(c, seq_len)
                 model.zero_grad(set_to_none=True)
                 loss_d = model.critic(z_fake, c).mean() - model.critic(z_real, c).mean() + cfg.lambda_gp * gradient_penalty(model, z_real, z_fake, c)

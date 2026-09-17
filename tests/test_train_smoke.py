@@ -25,7 +25,9 @@ def test_train_smoke_end_to_end(tmp_path):
     children = client.search_runs([run.info.experiment_id], f"tags.mlflow.parentRunId = '{run_id}'")
     assert len(children) == 2
     child_metrics = children[0].data.metrics
-    for key in ("val/huber_h1", "val/huber_h65", "test/ic_h1", "test/ic_h65", "text_gate_mean", "uw_s_h1", "uw_s_h65", "gan/disc_score", "test/text_gate_mean"):
+    for key in ("val/huber_h1", "val/huber_h65", "test/ic_h1", "test/ic_h65", "text_gate_mean", "uw_s_h1",
+                "uw_s_h65", "gan/disc_score", "test/text_gate_mean", "test/text_gate_mean_all_positions",
+                "test/dropped_bars", "gan/n_eval_real_shock_bin"):
         assert key in child_metrics, key
 
     for k in (0, 1):

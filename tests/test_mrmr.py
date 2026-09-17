@@ -50,3 +50,16 @@ def test_handles_nan_rows_and_constant_columns():
     X.loc[0, "x1"] = np.nan
     selected = mrmr_select(X, y, k=2)
     assert set(selected) == {"x1", "x3"}
+
+
+def test_feature_perfectamente_correlacionada_encabeza_el_ranking():
+    # R33: el estadístico F de una copia exacta del target es infinito; con posinf=0.0
+    # acababa con relevancia cero, es decir la última del ranking en vez de la primera.
+    X, y = make_data()
+    X["copia_exacta"] = y
+    selected = mrmr_select(X, y, k=1)
+    assert selected == ["copia_exacta"]
+    # también con dos targets: entra por la máxima relevancia sobre ambos
+    ruido = 0.1 * np.random.default_rng(1).normal(size=len(y))
+    y2 = np.stack([y, X["x4"].to_numpy() + ruido], axis=1)
+    assert mrmr_select(X, y2, k=1) == ["copia_exacta"]

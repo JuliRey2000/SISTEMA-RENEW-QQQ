@@ -217,6 +217,15 @@ def run_fold(k: int, fold: FoldSplit, frame: FeatureFrame, cfg: Config, paths: D
         "n_train": len(fold_data.train_pos), "n_val": len(fold_data.val_pos), "n_test": len(fold_data.test_pos),
         "n_features": len(fold_data.feature_names), "features": ",".join(fold_data.feature_names),
     })
+    # Diagnóstico: test_pos es test_idx ∩ valid, así que una barra interior descartada por un
+    # NaN deja dos barras no adyacentes contiguas en la rotación del backtest. Solo se cuenta.
+    dropped_bars = len(fold.test_idx) - len(fold_data.test_pos)
+    if dropped_bars:
+        log.warning("Pliegue %d: %d de %d barras de test descartadas por ventana incompleta o target NaN; "
+                    "las barras restantes no son contiguas en el backtest", k, dropped_bars, len(fold.test_idx))
+    else:
+        log.info("Pliegue %d: ninguna de las %d barras de test descartada", k, len(fold.test_idx))
+    mlflow.log_metric("test/dropped_bars", float(dropped_bars))
     (fold_dir / "mrmr_features.json").write_text(json.dumps(fold_data.feature_names), encoding="utf-8")
     fold_data.target_scaler.save(fold_dir / "target_scaler.json")
     with open(fold_dir / "feature_scaler.pkl", "wb") as fh:

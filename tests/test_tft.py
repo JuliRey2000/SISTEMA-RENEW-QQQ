@@ -1,4 +1,5 @@
 """Tests del encoder TFT: formas, pesos VSN normalizados y causalidad."""
+import pytest
 import torch
 
 from src.models.tft import InterpretableMultiHeadAttention, TFTEncoder, VariableSelectionNetwork
@@ -33,3 +34,13 @@ def test_encoder_is_causal_and_returns_weights():
     H2, _ = enc(x2)
     torch.testing.assert_close(H[:, :7], H2[:, :7])
     assert not torch.allclose(H[:, 7:], H2[:, 7:])
+
+
+def test_d_model_debe_ser_divisible_por_n_heads():
+    # R39: d_k = d_model // n_heads; con división inexacta el modelo se construía igual
+    # y cada cabeza perdía en silencio las dimensiones del resto.
+    with pytest.raises(ValueError, match="divisible por n_heads"):
+        InterpretableMultiHeadAttention(d_model=10, n_heads=4)
+    with pytest.raises(ValueError, match="d_model=10, n_heads=4"):
+        TFTEncoder(n_vars=3, d_model=10, n_heads=4)
+    InterpretableMultiHeadAttention(d_model=8, n_heads=4)  # divisible: no lanza

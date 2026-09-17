@@ -1,6 +1,7 @@
 """Tests de normalización OHLCV: etiqueta de vela, imputación y descarte fuera de rejilla."""
 import numpy as np
 import pandas as pd
+import pytest
 
 from src.data.ohlcv_loader import detect_bar_label, normalize_ohlcv
 
@@ -54,3 +55,15 @@ def test_off_grid_rows_are_dropped(grid_2021q1):
     out, _ = normalize_ohlcv(raw, grid, bar_label="end")
     assert len(out) == 13
     assert out["ts_close"].dt.strftime("%H:%M").iloc[0] == "10:00"
+
+
+def test_bar_label_invalido_lanza_error(grid_2021q1):
+    # R37: cualquier valor distinto de auto/start se comportaba como "end" en silencio
+    grid = grid_2021q1.head(13)
+    raw = make_raw(grid, "end")
+    with pytest.raises(ValueError, match="bar_label debe ser uno de"):
+        normalize_ohlcv(raw, grid, bar_label="END")
+    with pytest.raises(ValueError, match="'close'"):
+        normalize_ohlcv(raw, grid, bar_label="close")
+    for valido in ("auto", "start", "end"):
+        normalize_ohlcv(raw, grid, bar_label=valido)

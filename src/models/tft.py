@@ -43,6 +43,10 @@ class VariableSelectionNetwork(nn.Module):
 class InterpretableMultiHeadAttention(nn.Module):
     def __init__(self, d_model: int, n_heads: int, dropout: float = 0.0):
         super().__init__()
+        # d_k = d_model // n_heads: con una división inexacta el modelo se construía igual,
+        # perdiendo silenciosamente las dimensiones del resto en cada cabeza.
+        if n_heads <= 0 or d_model % n_heads != 0:
+            raise ValueError(f"d_model debe ser divisible por n_heads; se recibió d_model={d_model}, n_heads={n_heads}")
         self.n_heads, self.d_k = n_heads, d_model // n_heads
         self.q_proj = nn.ModuleList([nn.Linear(d_model, self.d_k) for _ in range(n_heads)])
         self.k_proj = nn.ModuleList([nn.Linear(d_model, self.d_k) for _ in range(n_heads)])
