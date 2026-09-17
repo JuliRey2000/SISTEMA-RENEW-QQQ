@@ -41,7 +41,7 @@ minuto. Sus runs quedan en `data/smoke/mlruns`.
 
 ## Runbook en Google Colab Pro
 
-1. Sube el repositorio a GitHub (o copia la carpeta a `MyDrive/qqq_hybrid/repo`).
+1. El repositorio vive en `https://github.com/JuliRey2000/SISTEMA-RENEW-QQQ.git`; la celda de setup lo clona sola. Sin GitHub, copia la carpeta a `MyDrive/qqq_hybrid/repo` y ajusta `REPO_DIR`.
 2. En Colab, guarda tu key en Secretos como `ALPHAVANTAGE_API_KEY`. `TIME_SERIES_INTRADAY`
    con histórico mensual requiere un plan Premium de Alpha Vantage; con key gratuita el
    descargador se detiene e informa `premium_endpoint`.

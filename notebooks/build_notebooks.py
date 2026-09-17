@@ -23,7 +23,7 @@ from pathlib import Path
 os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")
 
 IN_COLAB = "google.colab" in sys.modules
-REPO_URL = "https://github.com/TU_USUARIO/qqq_hybrid.git"  # cámbialo por tu repo
+REPO_URL = "https://github.com/JuliRey2000/SISTEMA-RENEW-QQQ.git"
 REPO_DIR = Path("/content/qqq_hybrid")
 
 if IN_COLAB:
