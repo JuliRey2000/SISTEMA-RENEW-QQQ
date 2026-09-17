@@ -17,6 +17,24 @@ from torch import nn
 
 
 class TextTimeCrossAttention(nn.Module):
+    """Atención cruzada texto-tiempo con compuerta.
+
+    Precondición de causalidad: este módulo **no** lleva máscara causal. Toda
+    posición de consulta de `H` atiende a los `2M` tokens de `T`, que cubren las
+    velas `[t-M+1, t]` donde `t` es la última vela de la ventana. Por tanto el
+    módulo solo es causal en la última posición de consulta: para ella todos los
+    tokens de texto están en su pasado, mientras que una posición intermedia
+    `i < L-1` ve tokens de velas posteriores a la suya, es decir información
+    futura respecto a esa posición.
+
+    El consumidor actual (`HybridModel`) respeta la precondición porque solo usa
+    `fused[:, -1]`. Cualquier otro uso de la salida -promediar `F`, añadir una
+    pérdida auxiliar en posiciones intermedias, reutilizar el módulo en otro
+    ensamblado- rompe la causalidad y exige pasar una `attn_mask` a
+    `nn.MultiheadAttention` que prohíba a cada consulta `i` los tokens de velas
+    posteriores a la vela de `i`.
+    """
+
     def __init__(self, d_model: int, n_heads: int, dropout: float = 0.0):
         super().__init__()
         self.mha = nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)

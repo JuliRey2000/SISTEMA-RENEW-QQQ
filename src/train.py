@@ -257,7 +257,10 @@ def run_fold(k: int, fold: FoldSplit, frame: FeatureFrame, cfg: Config, paths: D
     for name, value in metrics.items():
         if np.isfinite(value):
             mlflow.log_metric(f"test/{name}", float(value))
+    # `gate` es la compuerta de la última posición de consulta (la que predice); la media sobre
+    # todas las posiciones se registra aparte como diagnóstico secundario (spec §9.3 literal)
     mlflow.log_metric("test/text_gate_mean", float(test["gate"].mean()))
+    mlflow.log_metric("test/text_gate_mean_all_positions", float(test["gate_all_positions"]))
 
     oos = pd.DataFrame({
         "fold": k,

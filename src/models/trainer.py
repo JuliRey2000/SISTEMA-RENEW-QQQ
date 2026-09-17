@@ -47,7 +47,7 @@ def make_scheduler(optimizer: torch.optim.Optimizer, total_steps: int, warmup_st
 def train_epoch(model: nn.Module, criterion: nn.Module, loader: DataLoader, optimizer, scheduler, grad_scaler, device: str, grad_clip: float, use_amp: bool) -> dict[str, float]:
     model.train()
     criterion.train()
-    sums = {"loss_total": 0.0, "huber_h1": 0.0, "huber_h65": 0.0, "gate_mean": 0.0}
+    sums = {"loss_total": 0.0, "huber_h1": 0.0, "huber_h65": 0.0, "gate_mean": 0.0, "gate_mean_all_positions": 0.0}
     n_batches = 0
     for batch in loader:
         batch = move_batch(batch, device)
@@ -65,6 +65,7 @@ def train_epoch(model: nn.Module, criterion: nn.Module, loader: DataLoader, opti
         sums["huber_h1"] += float(task[0].item())
         sums["huber_h65"] += float(task[1].item())
         sums["gate_mean"] += float(out["gate_mean"].item())
+        sums["gate_mean_all_positions"] += float(out["gate_mean_all_positions"].item())
         n_batches += 1
     return {k: v / max(n_batches, 1) for k, v in sums.items()}
 
@@ -73,19 +74,25 @@ def train_epoch(model: nn.Module, criterion: nn.Module, loader: DataLoader, opti
 def predict(model: nn.Module, loader: DataLoader, device: str, use_amp: bool = False) -> dict[str, np.ndarray]:
     model.eval()
     preds, ys, gates, vsn_sum, n_total = [], [], [], None, 0
+    gate_all_sum = 0.0
     for batch in loader:
         batch = move_batch(batch, device)
         with torch.autocast(device_type=_device_type(device), dtype=torch.float16, enabled=use_amp):
             out = model(*(batch[k] for k in INPUT_KEYS))
         preds.append(out["pred"].float().cpu().numpy())
         ys.append(batch["y"].float().cpu().numpy())
+        # `gate_sample` es la compuerta de la última posición de consulta, la que predice
         gates.append(out["gate_sample"].float().cpu().numpy())
+        n_batch = len(batch["y"])
+        gate_all_sum += float(out["gate_mean_all_positions"].item()) * n_batch
         batch_vsn = out["vsn_weights"].float().mean(dim=1).sum(dim=0).cpu().numpy()
         vsn_sum = batch_vsn if vsn_sum is None else vsn_sum + batch_vsn
-        n_total += len(batch["y"])
+        n_total += n_batch
     return {
         "pred": np.concatenate(preds), "y": np.concatenate(ys), "gate": np.concatenate(gates),
         "vsn": vsn_sum / max(n_total, 1),
+        # Diagnóstico secundario: media sobre todas las posiciones de consulta (spec §9.3 literal)
+        "gate_all_positions": gate_all_sum / max(n_total, 1),
     }
 
 
