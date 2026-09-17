@@ -62,8 +62,16 @@ sesión (`data.emb_local_cache`, `/content/emb_cache` en `colab.yaml`) y se mape
 muestra lo indexa en cientos de filas al azar, y leerlas por Drive FUSE en cada acceso dominaría
 el tiempo de una época. Con `emb_local_cache: null` se mapea directamente desde `data.root`.
 
-Cada etapa es reanudable: el entrenamiento se retoma desde el último pliegue completado, un pliegue interrumpido a mitad se reentrena entero desde cero, y un pliegue también se reentrena si cambia su corte temporal, las features seleccionadas o los ajustes relevantes; el código registra una huella con sha256 para evitar que se mezclen modelos entrenados bajo splits o configuraciones diferentes.
-`train.py` solo reutiliza el marcador `.done` cuando existe y su huella coincide con la del run actual; un pliegue sin marcador se reentrena en su totalidad, y cualquier cambio en el corte, las features o los parámetros relevantes invalida el marcador.
+Cada etapa es reanudable. `train.py` reutiliza el modelo y el GAN ya entrenados de un pliegue
+solo si el marcador `.done` del artefacto guarda exactamente la huella sha256 con la que se
+generó. Esa huella cubre los datos, el corte temporal del pliegue, las features seleccionadas y
+los parámetros relevantes: si cambia cualquiera de ellos, o si falta el marcador, el pliegue se
+reentrena entero desde cero.
+
+Con el mismo mecanismo se cachea `artifacts/ffd.json`, el `d` de la diferenciación fraccional estimado sobre el entrenamiento del pliegue 1.
+Y `features/candle_mean_cls.npy`, las medias `[CLS]` por vela que condicionan el GAN, que se recalculan si cambian `k_in`, `k_off` o los embeddings.
+Ambos viven en la misma raíz persistente que los pliegues, así que una sesión de Colab cortada continúa donde la dejaste.
+
 Ablación sin inyección sintética: `python -m src.train --config configs/colab.yaml gan.enabled=false`.
 
 Para ver MLflow en Colab con un túnel, ejecuta:
@@ -84,7 +92,7 @@ o en Git Bash / Linux:
 MLFLOW_ALLOW_FILE_STORE=true mlflow ui --backend-store-uri ./mlruns
 ```
 
-MLflow 3.16 puso el disk store en modo mantenimiento; el proyecto lo mantiene porque reside en Drive o en la máquina local.
+MLflow 3.16 puso el disk store en modo mantenimiento; el proyecto lo mantiene porque los runs residen en Drive.
 
 ## Metodología en breve
 
