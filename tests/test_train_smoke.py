@@ -1,13 +1,35 @@
 """Smoke end-to-end: train.py con configs/smoke.yaml crea un run de MLflow completo en CPU.
 
 Incluye también tests unitarios de las utilidades de reanudación (fingerprint,
-can_resume) y de la caché de FFD sensible a cambios de datos o configuración.
+can_resume), la caché de FFD sensible a cambios de datos o configuración, y dos
+tests extremo a extremo que llaman a `main()` dos veces sobre la misma raíz para
+comprobar el cableado real de la reanudación en caliente.
 """
+import json
+from pathlib import Path
+
 import numpy as np
 import mlflow
 
 from src.config import data_paths, load_config
 from src.train import can_resume, fingerprint, main, mark_done, resolve_ffd
+
+
+def _smoke_args(root: Path, tracking: str, *extra: str) -> list[str]:
+    return ["--config", "configs/smoke.yaml", f"data.root={root.as_posix()}", f"mlflow.tracking_uri={tracking}", *extra]
+
+
+def _artifact_mtimes(root: Path) -> dict[str, int]:
+    """mtime de los marcadores .done y de los checkpoints: cambian solo si se recalculan."""
+    paths = sorted(root.glob("artifacts/**/*.done")) + sorted(root.glob("artifacts/**/*.pt"))
+    assert paths, "no se generó ningún checkpoint ni marcador"
+    return {p.relative_to(root).as_posix(): p.stat().st_mtime_ns for p in paths}
+
+
+def _child_runs(tracking: str, run_id: str):
+    client = mlflow.MlflowClient(tracking_uri=tracking)
+    experiment_id = client.get_run(run_id).info.experiment_id
+    return client.search_runs([experiment_id], f"tags.mlflow.parentRunId = '{run_id}'")
 
 
 def test_train_smoke_end_to_end(tmp_path):
@@ -95,3 +117,57 @@ def test_resolve_ffd_recomputes_when_cache_is_stale(tmp_path, monkeypatch):
     third = resolve_ffd(log_close, 1000, cfg, paths)
     assert third["train_end"] == 1000
     assert third == second
+
+
+def test_segunda_llamada_a_main_sobre_la_misma_raiz_reanuda(tmp_path):
+    """R31: el cableado real de run_fold y build_synthetic_bank reutiliza los artefactos.
+
+    La huella tiene que ser reproducible entre procesos: si no lo fuera, la segunda
+    llamada reentrenaría y reescribiría los marcadores.
+    """
+    root = tmp_path / "data"
+    tracking = (tmp_path / "mlruns").as_posix()
+    args = _smoke_args(root, tracking)
+
+    main(args)
+    antes = _artifact_mtimes(root)
+    assert len(antes) == 8  # 2 pliegues x (model_best.pt, timegan.pt) x (artefacto + .done)
+
+    run_id = main(args)
+    assert _artifact_mtimes(root) == antes  # nada se reescribió: se reutilizó todo
+
+    children = _child_runs(tracking, run_id)
+    assert len(children) == 2
+    for child in children:
+        assert child.data.tags.get("resumed") == "true", "el pliegue debería haber reanudado el modelo"
+        assert child.data.tags.get("gan_resumed") == "true", "el pliegue debería haber reanudado el GAN"
+
+
+def test_cambiar_cv_test_start_reentrena_y_reescribe_los_marcadores(tmp_path):
+    """R31/R21: mover el corte temporal invalida la huella, así que nada rancio se reutiliza.
+
+    Es el test que demuestra que la reanudación no puede colar un modelo entrenado sobre
+    filas que con el nuevo corte pertenecen al test.
+    """
+    root = tmp_path / "data"
+    tracking = (tmp_path / "mlruns").as_posix()
+
+    main(_smoke_args(root, tracking))
+    antes = _artifact_mtimes(root)
+    ffd_antes = json.loads((root / "artifacts" / "ffd.json").read_text(encoding="utf-8"))
+
+    run_id = main(_smoke_args(root, tracking, "cv.test_start='2021-10-01'"))
+    despues = _artifact_mtimes(root)
+
+    assert set(despues) == set(antes)
+    sin_reescribir = sorted(name for name in antes if despues[name] == antes[name])
+    assert not sin_reescribir, f"se reutilizaron artefactos con otro corte temporal: {sin_reescribir}"
+
+    children = _child_runs(tracking, run_id)
+    assert len(children) == 2
+    for child in children:
+        assert child.data.tags.get("resumed") is None, "no debería haber reanudado el modelo con otro corte"
+        assert child.data.tags.get("gan_resumed") is None, "no debería haber reanudado el GAN con otro corte"
+
+    ffd_despues = json.loads((root / "artifacts" / "ffd.json").read_text(encoding="utf-8"))
+    assert ffd_despues["train_end"] != ffd_antes["train_end"]  # d de FFD recalculado sobre el nuevo tramo
