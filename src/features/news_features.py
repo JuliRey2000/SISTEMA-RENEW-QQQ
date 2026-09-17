@@ -9,17 +9,43 @@ numérica.
 """
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 import pandas as pd
+
+log = logging.getLogger(__name__)
 
 NEWS_FEATURE_COLUMNS = [
     "n_in", "n_off", "sent_mean_in", "sent_mean_off",
     "known_frac_in", "known_frac_off", "sent_ewm_in", "sent_ewm_off",
 ]
 
+# Cobertura mínima de `probs` sobre los artículos alineados. El merge es `inner`: los
+# artículos sin fila en probs.parquet (por ejemplo si la sesión de embeddings se cortó y
+# el parquet quedó corto) desaparecerían de estas features, pero seguirían en `art_idx`
+# alimentando la rama de texto. Un descuadre así es casi imposible de diagnosticar, así
+# que se exige cobertura prácticamente total y se falla en caso contrario.
+MIN_PROBS_COVERAGE = 0.99
+
 
 def compute_news_features(aligned: pd.DataFrame, probs: pd.DataFrame, grid_ts_close: pd.Series, halflife: int = 13) -> pd.DataFrame:
+    duplicated = probs["article_id"].duplicated()
+    if duplicated.any():
+        primero = probs.loc[duplicated, "article_id"].iloc[0]
+        raise ValueError(
+            f"probs contiene article_id duplicados ({int(duplicated.sum())} filas repetidas; "
+            f"primero: {primero}); el merge multiplicaría artículos en las features de noticias"
+        )
     df = aligned.merge(probs[["article_id", "p_pos", "p_neg"]], on="article_id", how="inner")
+    coverage = len(df) / len(aligned) if len(aligned) else 1.0
+    log.info("Cobertura de probs sobre artículos alineados: %.4f (%d de %d)", coverage, len(df), len(aligned))
+    if coverage < MIN_PROBS_COVERAGE:
+        raise ValueError(
+            f"Cobertura de probs insuficiente: {coverage:.4f} < {MIN_PROBS_COVERAGE} "
+            f"({len(df)} de {len(aligned)} artículos alineados tienen probabilidades). "
+            f"Vuelve a ejecutar src.data.embeddings para completar probs.parquet"
+        )
     df["score"] = df["p_pos"].astype(float) - df["p_neg"].astype(float)
     agg = (
         df.groupby(["ts_close", "segment"])
