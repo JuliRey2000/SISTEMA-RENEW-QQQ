@@ -1,6 +1,7 @@
 # Overrides para Google Colab Pro con Drive montado.
 data:
   root: /content/drive/MyDrive/qqq_hybrid
+  emb_local_cache: /content/emb_cache   # disco local de la sesión: evita leer el memmap por Drive FUSE
 train:
   batch_size: 64
   amp: true

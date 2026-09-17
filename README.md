@@ -57,6 +57,11 @@ minuto. Sus runs quedan en `data/smoke/mlruns`.
 | Embeddings | `python -m src.data.embeddings --config configs/colab.yaml` | `embeddings/cls_fp16.npy`, `probs.parquet` | 20 min (A100) a 2 h (T4) |
 | Entrenamiento | `python -m src.train --config configs/colab.yaml` | `artifacts/`, `mlruns/` | 1 a 3 h |
 
+Al empezar el entrenamiento, `embeddings/cls_fp16.npy` se copia una vez al disco local de la
+sesión (`data.emb_local_cache`, `/content/emb_cache` en `colab.yaml`) y se mapea desde ahí: cada
+muestra lo indexa en cientos de filas al azar, y leerlas por Drive FUSE en cada acceso dominaría
+el tiempo de una época. Con `emb_local_cache: null` se mapea directamente desde `data.root`.
+
 Cada etapa es reanudable: el entrenamiento se retoma desde el último pliegue completado, un pliegue interrumpido a mitad se reentrena entero desde cero, y un pliegue también se reentrena si cambia su corte temporal, las features seleccionadas o los ajustes relevantes; el código registra una huella con sha256 para evitar que se mezclen modelos entrenados bajo splits o configuraciones diferentes.
 `train.py` solo reutiliza el marcador `.done` cuando existe y su huella coincide con la del run actual; un pliegue sin marcador se reentrena en su totalidad, y cualquier cambio en el corte, las features o los parámetros relevantes invalida el marcador.
 Ablación sin inyección sintética: `python -m src.train --config configs/colab.yaml gan.enabled=false`.

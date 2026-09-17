@@ -8,7 +8,10 @@ ejecutar el pipeline completo en CPU en menos de un minuto.
 from __future__ import annotations
 
 import json
+import logging
+import shutil
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -17,6 +20,8 @@ from src.config import DataPaths
 from src.data.alignment import align_news
 from src.data.calendar import build_rth_grid
 from src.data.embeddings import load_embeddings
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -66,11 +71,34 @@ def make_synthetic_bundle(n_bars: int, n_articles: int, start: str, seed: int = 
     return DataBundle(ohlcv=ohlcv, aligned=aligned, probs=probs, emb=emb, bar_label="synthetic")
 
 
-def load_real_bundle(paths: DataPaths) -> DataBundle:
+def resolve_emb_path(emb_cls: Path, local_cache: str | Path | None) -> Path:
+    """Ruta del memmap de embeddings a mapear, copiándolo antes a disco local si procede.
+
+    Cada muestra indexa cientos de filas de 768 fp16 al azar; con `data.root` en Drive el
+    memmap se leería por FUSE en cada acceso, lo que domina el tiempo de una época. Cuando
+    `data.emb_local_cache` está definido, el archivo se copia una vez al disco local de la
+    sesión y se mapea la copia. Una copia previa del mismo tamaño en bytes se reutiliza.
+    """
+    emb_cls = Path(emb_cls)
+    if not local_cache:
+        return emb_cls
+    cache_dir = Path(local_cache)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    local = cache_dir / emb_cls.name
+    size_mb = emb_cls.stat().st_size / 1e6
+    if local.exists() and local.stat().st_size == emb_cls.stat().st_size:
+        log.info("Embeddings ya en la caché local %s (%.1f MB); se mapea la copia existente", local, size_mb)
+        return local
+    log.info("Copiando embeddings a la caché local %s (%.1f MB); se mapeará la copia", local, size_mb)
+    shutil.copy2(emb_cls, local)
+    return local
+
+
+def load_real_bundle(paths: DataPaths, emb_local_cache: str | Path | None = None) -> DataBundle:
     ohlcv = pd.read_parquet(paths.processed_ohlcv)
     aligned = pd.read_parquet(paths.news_aligned)
     probs = pd.read_parquet(paths.emb_probs)
-    emb = load_embeddings(paths.emb_cls)
+    emb = load_embeddings(resolve_emb_path(paths.emb_cls, emb_local_cache))
     meta = paths.processed_ohlcv.with_suffix(".meta.json")
     bar_label = json.loads(meta.read_text(encoding="utf-8")).get("bar_label", "unknown") if meta.exists() else "unknown"
     return DataBundle(ohlcv=ohlcv, aligned=aligned, probs=probs, emb=emb, bar_label=bar_label)

@@ -106,7 +106,7 @@ def _resumable(label: str, artifact: Path, fp: str) -> bool:
 def load_bundle(cfg: Config) -> DataBundle:
     if cfg.data.synthetic:
         return make_synthetic_bundle(cfg.data.synthetic_n_bars, cfg.data.synthetic_n_articles, cfg.data.synthetic_start, seed=cfg.train.seed, d_emb=cfg.model.d_emb)
-    return load_real_bundle(data_paths(cfg))
+    return load_real_bundle(data_paths(cfg), cfg.data.get("emb_local_cache"))
 
 
 def resolve_ffd(log_close: np.ndarray, train_end: int, cfg: Config, paths: DataPaths) -> dict:
@@ -172,20 +172,34 @@ def build_synthetic_bank(k: int, fold: FoldSplit, fold_data: FoldData, frame: Fe
         torch.save(model.state_dict(), ckpt)
         mark_done(ckpt, fp)
 
-    shock = anchors[bins[anchors] == cfg.gan.shock_bin]
-    if len(shock) == 0:
-        shock = anchors
+    # Filas de X (y de anchors) cuyo anclaje cae en el decil de shock; respaldo: todas
+    shock_rows = np.flatnonzero(bins[anchors] == cfg.gan.shock_bin)
+    shock_fallback = len(shock_rows) == 0
+    if shock_fallback:
+        shock_rows = np.arange(len(anchors))
+    shock = anchors[shock_rows]
     chosen = rng.choice(shock, cfg.gan.n_synthetic, replace=True)
     C_shock = build_conditions(mean_cls, chosen, bins, cfg.gan.n_vol_bins, force_bin=cfg.gan.shock_bin)
     seq = sample_sequences(model, C_shock, L + H, device=device, seed=cfg.train.seed + k)
     y_raw = targets_from_sequences(seq, fold_data.ret_col, fold_data.ret_mean, fold_data.ret_std, L, H)
     y_std = fold_data.target_scaler.transform(y_raw).astype(np.float32)
 
-    n_eval = min(len(X), len(seq), 512)
-    disc = discriminative_score(X[:n_eval], seq[:n_eval], epochs=cfg.gan.disc_epochs, device=device)
+    # El score discriminativo y el PCA deben comparar poblaciones del mismo régimen: las
+    # sintéticas están condicionadas a force_bin = shock_bin, así que las reales se muestrean
+    # al azar entre los anclajes de ese mismo decil (no las 512 cronológicamente más tempranas).
+    n_eval = min(len(shock_rows), len(seq), 512)
+    eval_rows = np.sort(rng.choice(shock_rows, n_eval, replace=False))
+    real_eval, synth_eval = X[eval_rows], seq[:n_eval]
+    if shock_fallback:
+        log.warning("Pliegue %d: decil de shock %d vacío; el score discriminativo usa %d ventanas reales de todos los anclajes (respaldo)", k, cfg.gan.shock_bin, n_eval)
+    else:
+        log.info("Pliegue %d: score discriminativo sobre %d ventanas reales del decil %d (de %d disponibles)", k, n_eval, cfg.gan.shock_bin, len(shock_rows))
+    disc = discriminative_score(real_eval, synth_eval, epochs=cfg.gan.disc_epochs, device=device)
     mlflow.log_metric("gan/disc_score", disc)
     mlflow.log_metric("gan/n_train_sequences", float(len(X)))
-    log_figure(plots.plot_gan_pca(X[:n_eval], seq[:n_eval]), "figures/gan_pca.png")
+    mlflow.log_metric("gan/n_eval_real_shock_bin", float(n_eval))
+    mlflow.log_metric("gan/eval_shock_bin_fallback", float(shock_fallback))
+    log_figure(plots.plot_gan_pca(real_eval, synth_eval), "figures/gan_pca.png")
     log_figure(plots.plot_gan_paths(X, seq, fold_data.ret_col), "figures/gan_paths.png")
     return SyntheticBank(x_num=seq[:, :L].astype(np.float32), y=y_std, anchor_pos=chosen.astype(np.int64))
 
@@ -218,9 +232,14 @@ def run_fold(k: int, fold: FoldSplit, frame: FeatureFrame, cfg: Config, paths: D
     sampler = MixedBatchSampler(len(fold_data.train_pos), n_syn, cfg.train.batch_size, cfg.gan.rho, seed=cfg.train.seed + k)
     workers = int(cfg.train.num_workers)
     pin = device.startswith("cuda")
-    train_loader = DataLoader(make_dataset(fold_data.train_pos, bank), batch_sampler=sampler, num_workers=workers, pin_memory=pin)
-    val_loader = DataLoader(make_dataset(fold_data.val_pos), batch_size=cfg.train.batch_size * 2, shuffle=False, num_workers=workers, pin_memory=pin)
-    test_loader = DataLoader(make_dataset(fold_data.test_pos), batch_size=cfg.train.batch_size * 2, shuffle=False, num_workers=workers, pin_memory=pin)
+    # persistent_workers evita recrear los procesos (y volver a abrir el memmap de
+    # embeddings) en cada época; solo es válido con num_workers > 0
+    loader_kwargs = {"num_workers": workers, "pin_memory": pin}
+    if workers > 0:
+        loader_kwargs["persistent_workers"] = True
+    train_loader = DataLoader(make_dataset(fold_data.train_pos, bank), batch_sampler=sampler, **loader_kwargs)
+    val_loader = DataLoader(make_dataset(fold_data.val_pos), batch_size=cfg.train.batch_size * 2, shuffle=False, **loader_kwargs)
+    test_loader = DataLoader(make_dataset(fold_data.test_pos), batch_size=cfg.train.batch_size * 2, shuffle=False, **loader_kwargs)
 
     # Huella de la reanudación del modelo: config relevante, splits del pliegue,
     # datos numéricos y de texto hasta el final de validación, y el banco sintético

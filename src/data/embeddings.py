@@ -69,6 +69,26 @@ def load_embeddings(path: Path) -> np.memmap:
     return np.load(path, mmap_mode="r")
 
 
+def check_row_is_article_id(ids: np.ndarray, start: int, stop: int) -> None:
+    """Verifica el invariante `article_id == fila del memmap` para el tramo [start, stop).
+
+    El memmap se escribe por posición en el marco `news`, pero todos los consumidores
+    (`build_article_index`, `compute_candle_mean_cls`, `HybridDataset._text`) leen por
+    `article_id`. Si el marco no llega ordenado con `article_id = arange(len(news))`, cada
+    artículo quedaría emparejado con el embedding de otro sin que nada fallara.
+    """
+    expected = np.arange(start, stop)
+    ids = np.asarray(ids)
+    mismatch = np.flatnonzero(ids != expected)
+    if mismatch.size:
+        row = start + int(mismatch[0])
+        raise ValueError(
+            f"El invariante article_id == fila del memmap no se cumple: en la fila {row} se "
+            f"esperaba article_id {row} y se encontró {ids[int(mismatch[0])]}. Ordena news por "
+            f"article_id y asegúrate de que sea arange(len(news)) antes de calcular embeddings."
+        )
+
+
 def embed_news(news: pd.DataFrame, out_dir: Path, encoder: Encoder, batch_size: int = 256, block_size: int = 50_000) -> Path:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -92,6 +112,7 @@ def embed_news(news: pd.DataFrame, out_dir: Path, encoder: Encoder, batch_size: 
         for i in range(block_start, block_end, batch_size):
             j = min(i + batch_size, block_end)
             cls, probs = encoder.encode(texts[i:j])
+            check_row_is_article_id(ids[i:j], i, j)
             cls_mm[i:j] = cls
             probs_rows.append(probs)
         cls_mm.flush()
