@@ -1,12 +1,9 @@
-"""Embeddings FinBERT congelados (Sección 6.4 de la spec).
+"""Embeddings FinBERT congelados sobre `news_all.parquet` y `news_overlap.parquet` (Secciones 6.4 y 9 de la spec).
 
 Para cada artículo se guarda el estado oculto `[CLS]` de la última capa
 (768 dims) en un memmap fp16 indexado por `article_id`, y el softmax de los
-logits de sentimiento en orden (positive, negative, neutral). La escritura es
-por bloques de `block_size` artículos con un `progress.json`, de modo que una
-sesión de Colab cortada se reanuda desde el último bloque completo.
-
-Uso: python -m src.data.embeddings --config configs/colab.yaml
+logits de sentimiento en orden (positive, negative, neutral).
+Con `news.text_mode: title` usa `max_tokens: 64` (más rápido).
 """
 from __future__ import annotations
 
@@ -20,7 +17,7 @@ from typing import Protocol
 import numpy as np
 import pandas as pd
 
-from src.config import data_paths, load_config
+from src.config import Config, data_paths, load_config
 
 log = logging.getLogger(__name__)
 
@@ -31,12 +28,20 @@ class Encoder(Protocol):
     def encode(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]: ...
 
 
+def resolve_max_tokens(cfg: Config) -> int:
+    """Con `text_mode: title` usa `max_tokens: 64`; con `title_summary` usa `cfg.news.max_tokens` (128)."""
+    text_mode = str(cfg.news.get("text_mode", "title"))
+    if text_mode == "title":
+        return 64
+    return int(cfg.news.get("max_tokens", 128))
+
+
 class FinBertEncoder:
     """Envuelve ProsusAI/finbert. fp16 en GPU, fp32 en CPU."""
 
     LABELS = ("positive", "negative", "neutral")
 
-    def __init__(self, model_name: str = "ProsusAI/finbert", device: str | None = None, max_tokens: int = 128):
+    def __init__(self, model_name: str = "ProsusAI/finbert", device: str | None = None, max_tokens: int = 64):
         import torch
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
@@ -70,13 +75,7 @@ def load_embeddings(path: Path) -> np.memmap:
 
 
 def check_row_is_article_id(ids: np.ndarray, start: int, stop: int) -> None:
-    """Verifica el invariante `article_id == fila del memmap` para el tramo [start, stop).
-
-    El memmap se escribe por posición en el marco `news`, pero todos los consumidores
-    (`build_article_index`, `compute_candle_mean_cls`, `HybridDataset._text`) leen por
-    `article_id`. Si el marco no llega ordenado con `article_id = arange(len(news))`, cada
-    artículo quedaría emparejado con el embedding de otro sin que nada fallara.
-    """
+    """Verifica el invariante `article_id == fila del memmap` para el tramo [start, stop)."""
     expected = np.arange(start, stop)
     ids = np.asarray(ids)
     mismatch = np.flatnonzero(ids != expected)
@@ -122,7 +121,6 @@ def embed_news(news: pd.DataFrame, out_dir: Path, encoder: Encoder, batch_size: 
             "p_pos": block_probs[:, 0], "p_neg": block_probs[:, 1], "p_neu": block_probs[:, 2],
         }).to_parquet(probs_dir / f"block_{block_start:09d}.parquet", index=False)
         progress = {"next": block_end, "n": n}
-        # Escritura atómica de progress.json: temp file + os.replace() para evitar corrupción en caso de corte
         tmp_path = progress_path.with_suffix(".json.tmp")
         tmp_path.write_text(json.dumps(progress), encoding="utf-8")
         os.replace(str(tmp_path), str(progress_path))
@@ -136,16 +134,34 @@ def embed_news(news: pd.DataFrame, out_dir: Path, encoder: Encoder, batch_size: 
 
 
 def main(argv: list[str] | None = None) -> Path:
-    parser = argparse.ArgumentParser(description="Calcula embeddings FinBERT de news_ndx.parquet")
+    parser = argparse.ArgumentParser(description="Calcula embeddings FinBERT de news_all.parquet y news_overlap.parquet")
     parser.add_argument("--config", default="configs/default.yaml")
     parser.add_argument("overrides", nargs="*")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
     cfg = load_config(args.config, args.overrides)
     paths = data_paths(cfg)
-    news = pd.read_parquet(paths.news_ndx, columns=["article_id", "text"])
-    encoder = FinBertEncoder(cfg.news.finbert_model, max_tokens=cfg.news.max_tokens)
-    return embed_news(news, paths.emb_dir, encoder, cfg.news.embed_batch_size, cfg.news.block_size)
+    max_tok = resolve_max_tokens(cfg)
+    encoder = FinBertEncoder(cfg.news.finbert_model, max_tokens=max_tok)
+
+    src_path = paths.news_all if paths.news_all.exists() else paths.news_ndx
+    news = pd.read_parquet(src_path, columns=["article_id", "text"])
+    cls_main = embed_news(news, paths.emb_dir, encoder, cfg.news.embed_batch_size, cfg.news.block_size)
+
+    if paths.news_overlap.exists():
+        overlap = pd.read_parquet(paths.news_overlap, columns=["article_id", "text"])
+        if not overlap.empty:
+            embed_news(overlap, paths.emb_overlap_dir, encoder, cfg.news.embed_batch_size, cfg.news.block_size)
+            from src.data.corpus import evaluate_overlap_calibration, format_overlap_report
+
+            ov_full = pd.read_parquet(paths.news_overlap)
+            ov_probs = pd.read_parquet(paths.emb_overlap_dir / "probs.parquet")
+            cal = evaluate_overlap_calibration(ov_full, ov_probs)
+            rep_path = Path("reports/news_overlap.md")
+            rep_path.parent.mkdir(parents=True, exist_ok=True)
+            rep_path.write_text(format_overlap_report(cal), encoding="utf-8")
+
+    return cls_main
 
 
 if __name__ == "__main__":

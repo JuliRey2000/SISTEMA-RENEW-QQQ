@@ -6,8 +6,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.config import DataPaths
-from src.data.embeddings import embed_news, load_embeddings
+from src.config import DataPaths, load_config
+from src.data.embeddings import embed_news, load_embeddings, resolve_max_tokens
 from src.data.synthetic import load_real_bundle
 
 
@@ -29,6 +29,13 @@ class FakeEncoder:
 
 def make_news(n):
     return pd.DataFrame({"article_id": np.arange(n), "text": ["x" * (i + 1) for i in range(n)]})
+
+
+def test_resolve_max_tokens_uses_64_for_title_mode():
+    cfg_title = load_config("configs/default.yaml", ["news.text_mode=title"])
+    assert resolve_max_tokens(cfg_title) == 64
+    cfg_sum = load_config("configs/default.yaml", ["news.text_mode=title_summary"])
+    assert resolve_max_tokens(cfg_sum) == 128
 
 
 def test_embed_news_writes_memmap_and_probs(tmp_path):
@@ -76,7 +83,7 @@ def _write_real_bundle(root: Path) -> None:
     }).to_parquet(root / "processed" / "qqq_30min.parquet", index=False)
     pd.DataFrame({
         "article_id": [0, 1], "ts_utc": ts[:2].tz_convert("UTC"), "ts_close": ts[1:3],
-        "segment": ["in", "in"], "time_known": [1, 1],
+        "segment": ["company_in", "company_in"], "time_known": [1, 1],
     }).to_parquet(root / "processed" / "news_aligned.parquet", index=False)
     pd.DataFrame({"article_id": [0, 1], "p_pos": [0.5, 0.4], "p_neg": [0.2, 0.3], "p_neu": [0.3, 0.3]}).to_parquet(
         root / "embeddings" / "probs.parquet", index=False)
