@@ -94,12 +94,30 @@ def build_processed(raw_dir: Path, out_path: Path, start: str, end: str, bar_lab
 def main(argv: list[str] | None = None) -> pd.DataFrame:
     parser = argparse.ArgumentParser(description="Normaliza la caché mensual a la rejilla RTH")
     parser.add_argument("--config", default="configs/default.yaml")
+    parser.add_argument("--asset", default=None, help="Activo específico (nq, qqq) o por defecto symbol + test_symbol")
     parser.add_argument("overrides", nargs="*")
     args = parser.parse_args(argv)
     cfg = load_config(args.config, args.overrides)
     paths = data_paths(cfg)
     logging.basicConfig(level=logging.INFO)
-    return build_processed(paths.raw_dir, paths.processed_ohlcv, cfg.data.start, cfg.data.end, cfg.data.bar_label, cfg.data.bar_minutes)
+
+    if args.asset:
+        assets = [args.asset.lower()]
+    else:
+        assets = [str(cfg.data.symbol).lower()]
+        test_sym = cfg.data.get("test_symbol")
+        if test_sym and str(test_sym).lower() not in assets:
+            assets.append(str(test_sym).lower())
+
+    last_df = pd.DataFrame()
+    for asset in assets:
+        raw_dir = paths.raw_30m_dir(asset)
+        out_path = paths.processed_ohlcv_for(asset)
+        if not raw_dir.exists() and asset != str(cfg.data.symbol).lower():
+            log.warning("Directorio %s no encontrado para el activo secundario %s; se omite", raw_dir, asset)
+            continue
+        last_df = build_processed(raw_dir, out_path, cfg.data.start, cfg.data.end, cfg.data.bar_label, cfg.data.bar_minutes)
+    return last_df
 
 
 if __name__ == "__main__":

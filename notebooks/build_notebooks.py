@@ -14,7 +14,7 @@ SETUP_MD = """## Setup de Colab
 
 Monta Drive, instala dependencias y clona el repositorio. Si trabajas sin GitHub,
 copia el repo a `MyDrive/qqq_hybrid/repo` y ajusta `REPO_DIR`.
-La key de Alpha Vantage se lee de los secretos de Colab (icono de la llave)."""
+La key `DATABENTO_API_KEY` se lee de los secretos de Colab (icono de la llave)."""
 
 SETUP_CODE = '''import os, sys
 from pathlib import Path
@@ -33,10 +33,15 @@ if IN_COLAB:
         os.system(f"git clone {REPO_URL} {REPO_DIR}")
     os.chdir(REPO_DIR)
     os.system("pip install -q -r requirements.txt")
-    try:
-        os.environ["ALPHAVANTAGE_API_KEY"] = userdata.get("ALPHAVANTAGE_API_KEY")
-    except Exception:
-        print("Sin secreto ALPHAVANTAGE_API_KEY: la descarga de precios no funcionará en esta sesión")
+    for secret_name in ("DATABENTO_API_KEY", "ALPHAVANTAGE_API_KEY"):
+        try:
+            val = userdata.get(secret_name)
+            if val:
+                os.environ[secret_name] = val
+        except Exception:
+            pass
+    if "DATABENTO_API_KEY" not in os.environ:
+        print("Sin secreto DATABENTO_API_KEY en Colab: añádelo en el icono de la llave para descargar de Databento")
     CONFIG = "configs/colab.yaml"
 else:
     os.chdir(Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd())

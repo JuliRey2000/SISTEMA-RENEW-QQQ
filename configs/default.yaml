@@ -3,7 +3,9 @@
 
 data:
   root: ./data                 # raíz de datos persistentes (Drive en Colab)
-  symbol: QQQ
+  provider: databento          # databento | alphavantage
+  symbol: NQ                   # serie de entrenamiento, validación, FFD, mRMR y TimeGAN
+  test_symbol: QQQ             # serie de evaluación y backtest OOS (null = usar el mismo symbol)
   interval: 30min
   start: "2015-01-01"
   end: "2023-12-31"
@@ -16,6 +18,19 @@ data:
   synthetic_start: "2021-01-04"
   emb_local_cache: null        # directorio de disco local donde copiar cls_fp16.npy antes de
                                # mapearlo; null = mapear directamente desde data.root
+
+databento:
+  schema: ohlcv-1m
+  nq_dataset: GLBX.MDP3
+  nq_symbol: NQ.v.0            # contrato continuo por volumen (front-month) en CME Globex
+  nq_stype_in: continuous
+  nq_start: "2015-01-01"       # bóveda histórica completa 1m desde 2015 para este y futuros proyectos
+  nq_end: "2026-09-30"         # hasta septiembre de 2026
+  qqq_dataset: XNAS.ITCH
+  qqq_symbol: QQQ
+  qqq_stype_in: raw_symbol
+  qqq_start: "2018-05-01"      # inicio histórico de XNAS.ITCH en Databento (cubre warmup 2018 + test 2019+)
+  qqq_end: "2026-09-30"
 
 news:
   hf_repo: Zihan1004/FNSPID

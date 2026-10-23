@@ -42,20 +42,19 @@ minuto. Sus runs quedan en `data/smoke/mlruns`.
 ## Runbook en Google Colab Pro
 
 1. El repositorio vive en `https://github.com/JuliRey2000/SISTEMA-RENEW-QQQ.git`; la celda de setup lo clona sola. Sin GitHub, copia la carpeta a `MyDrive/qqq_hybrid/repo` y ajusta `REPO_DIR`.
-2. En Colab, guarda tu key en Secretos como `ALPHAVANTAGE_API_KEY`. `TIME_SERIES_INTRADAY`
-   con histórico mensual requiere un plan Premium de Alpha Vantage; con key gratuita el
-   descargador se detiene e informa `premium_endpoint`.
+2. En Colab, guarda tu key de Databento en Secretos (icono de la llave) como `DATABENTO_API_KEY`.
 3. Ejecuta la celda de setup de cualquiera de los notebooks (monta Drive, clona, instala).
 4. Lanza las etapas en orden desde una celda con `!`:
 
 | Paso | Comando | Salida en `MyDrive/qqq_hybrid/` | Tiempo estimado |
 |---|---|---|---|
-| Precios | `python -m src.data.alphavantage --config configs/colab.yaml` | `raw/qqq_30min/YYYY-MM.parquet` | 2 min (Premium) |
-| Rejilla | `python -m src.data.ohlcv_loader --config configs/colab.yaml` | `processed/qqq_30min.parquet` | 1 min |
+| Costo (opcional) | `python -m src.data.databento --config configs/colab.yaml --cost-only` | Consulta gratuita en USD antes de bajar | 5 s |
+| Precios 1m + 30m | `python -m src.data.databento --config configs/colab.yaml` | `raw/nq_1m/`, `raw/nq_30min/` (2015–2026) y `raw/qqq_1m/`, `raw/qqq_30min/` (2018–2026) | 1 a 2 min |
+| Rejilla RTH | `python -m src.data.ohlcv_loader --config configs/colab.yaml` | `processed/nq_30min.parquet` (train) y `processed/qqq_30min.parquet` (test OOS) | 1 min |
 | FNSPID | `python -m src.data.fnspid --config configs/colab.yaml` | `processed/news_ndx.parquet` | 30 a 60 min (22 GB) |
 | Alineación | `python -m src.data.alignment --config configs/colab.yaml` | `processed/news_aligned.parquet` | 1 min |
 | Embeddings | `python -m src.data.embeddings --config configs/colab.yaml` | `embeddings/cls_fp16.npy`, `probs.parquet` | 20 min (A100) a 2 h (T4) |
-| Entrenamiento | `python -m src.train --config configs/colab.yaml` | `artifacts/`, `mlruns/` | 1 a 3 h |
+| Entrenamiento | `python -m src.train --config configs/colab.yaml` | `artifacts/`, `mlruns/` (entrena en `NQ`, evalúa OOS en `QQQ`) | 1 a 3 h |
 
 Al empezar el entrenamiento, `embeddings/cls_fp16.npy` se copia una vez al disco local de la
 sesión (`data.emb_local_cache`, `/content/emb_cache` en `colab.yaml`) y se mapea desde ahí: cada

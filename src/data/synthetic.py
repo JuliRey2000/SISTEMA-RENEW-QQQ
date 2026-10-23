@@ -31,6 +31,9 @@ class DataBundle:
     probs: pd.DataFrame
     emb: np.ndarray
     bar_label: str = "unknown"
+    test_ohlcv: pd.DataFrame | None = None
+    train_symbol: str = "QQQ"
+    test_symbol: str = "QQQ"
 
 
 def make_synthetic_ohlcv(grid: pd.DataFrame, seed: int = 0, vol: float = 0.002) -> pd.DataFrame:
@@ -94,11 +97,48 @@ def resolve_emb_path(emb_cls: Path, local_cache: str | Path | None) -> Path:
     return local
 
 
-def load_real_bundle(paths: DataPaths, emb_local_cache: str | Path | None = None) -> DataBundle:
-    ohlcv = pd.read_parquet(paths.processed_ohlcv)
+def load_real_bundle(
+    paths: DataPaths,
+    emb_local_cache: str | Path | None = None,
+    train_symbol: str = "qqq",
+    test_symbol: str | None = None,
+) -> DataBundle:
+    train_sym = str(train_symbol or "qqq").lower()
+    train_path = paths.processed_ohlcv_for(train_sym)
+    if not train_path.exists() and paths.processed_ohlcv.exists():
+        train_path = paths.processed_ohlcv
+        train_sym = "qqq"
+    ohlcv = pd.read_parquet(train_path)
     aligned = pd.read_parquet(paths.news_aligned)
     probs = pd.read_parquet(paths.emb_probs)
     emb = load_embeddings(resolve_emb_path(paths.emb_cls, emb_local_cache))
-    meta = paths.processed_ohlcv.with_suffix(".meta.json")
+    meta = train_path.with_suffix(".meta.json")
     bar_label = json.loads(meta.read_text(encoding="utf-8")).get("bar_label", "unknown") if meta.exists() else "unknown"
-    return DataBundle(ohlcv=ohlcv, aligned=aligned, probs=probs, emb=emb, bar_label=bar_label)
+
+    test_ohlcv: pd.DataFrame | None = None
+    resolved_test_sym = train_sym.upper()
+    if test_symbol and str(test_symbol).lower() != train_sym:
+        t_sym = str(test_symbol).lower()
+        test_path = paths.processed_ohlcv_for(t_sym)
+        if not test_path.exists():
+            raise FileNotFoundError(
+                f"Falta el parquet procesado del activo de test '{test_symbol}': {test_path}. "
+                f"Ejecute antes `python -m src.data.ohlcv_loader`."
+            )
+        test_ohlcv = pd.read_parquet(test_path)
+        resolved_test_sym = t_sym.upper()
+        log.info(
+            "Bundle cruzado cargado: entrenamiento en %s (%d velas) y test OOS en %s (%d velas)",
+            train_sym.upper(), len(ohlcv), resolved_test_sym, len(test_ohlcv),
+        )
+
+    return DataBundle(
+        ohlcv=ohlcv,
+        aligned=aligned,
+        probs=probs,
+        emb=emb,
+        bar_label=bar_label,
+        test_ohlcv=test_ohlcv,
+        train_symbol=train_sym.upper(),
+        test_symbol=resolved_test_sym,
+    )

@@ -84,3 +84,88 @@ def prepare_fold(frame: FeatureFrame, fold: FoldSplit, cfg: Config) -> FoldData:
         ret_col=selected.index("ret_1"),
         ret_mean=float(scaler.mean_[ret_all]), ret_std=float(scaler.scale_[ret_all]),
     )
+
+
+def prepare_test_asset_fold(
+    frame_train: FeatureFrame,
+    test_ohlcv: pd.DataFrame,
+    bundle: DataBundle,
+    fold: FoldSplit,
+    fold_data: FoldData,
+    cfg: Config,
+    ffd_d: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Prepara las matrices `(x_test_scaled, y_test_std, test_pos)` sobre el activo de test (p. ej. QQQ).
+
+    Garantía anti-lookahead y de escala:
+    1. Todos los estimadores (`ffd_d`, `feature_scaler`, `mrmr_select`, `target_scaler`) provienen
+       exclusivamente del tramo de entrenamiento del activo primario (NQ) en `fold_data`.
+    2. Para que `ffd_logclose` no sufra un desplazamiento de escala por la diferencia de nivel nominal
+       entre NQ (~15 000) y QQQ (~375), los precios de QQQ se multiplican por la razón fija
+       `R_k = close_NQ[anchor] / close_QQQ[anchor]` medida en `anchor = fold.train_end - 1`
+       (estrictamente antes de la purga/embargo de `2H` barras y del inicio del test).
+    3. Multiplicar OHLC por la constante `R_k` deja idénticos todos los retornos (`y1`, `y65`,
+       `ret_1..13`) y todos los indicadores relativos (`rsi`, `macd_diff`, `bb`, `atr_14_rel`,
+       `ema_ratio`, `hl_range`, `vwap_dev`, `overnight_gap`), al tiempo que alinea el nivel de
+       `log(close)` con el del escalador de entrenamiento sin usar ningún dato futuro.
+    4. Si `test_ohlcv` empieza después que `frame_train.grid` (p. ej. XNAS.ITCH en 2018-05 vs 2015-01),
+       el tramo previo a la primera barra de QQQ (que queda años antes de `test_start`) se rellena
+       hacia atrás con NQ escalado al primer precio de QQQ para que la ventana de convolución FFD
+       esté completa desde la primera sesión de QQQ.
+    """
+    price_cols = ["open", "high", "low", "close"]
+    grid_full = frame_train.grid[["ts_close", "session_date", "bar_in_session", "bars_in_session"]].copy()
+    nq_ohlcv = bundle.ohlcv.reset_index(drop=True)
+
+    t_df = test_ohlcv[["ts_close", *price_cols, "volume", "imputed"]].drop_duplicates("ts_close")
+    merged = grid_full.merge(t_df, on="ts_close", how="left")
+
+    valid_qqq = np.flatnonzero(merged["close"].notna().to_numpy())
+    if len(valid_qqq) == 0:
+        raise ValueError("El activo de test no tiene ninguna vela coincidente con la rejilla RTH")
+
+    first_idx = int(valid_qqq[0])
+    if first_idx > 0:
+        splice_ratio = float(merged["close"].iloc[first_idx]) / float(nq_ohlcv["close"].iloc[first_idx])
+        for col in price_cols:
+            merged.loc[: first_idx - 1, col] = nq_ohlcv.loc[: first_idx - 1, col].to_numpy(dtype=float) * splice_ratio
+        merged.loc[: first_idx - 1, "volume"] = nq_ohlcv.loc[: first_idx - 1, "volume"].to_numpy(dtype="int64")
+        merged.loc[: first_idx - 1, "imputed"] = False
+
+    # Relleno causal hacia adelante por si hubiera algún hueco puntual posterior a first_idx
+    merged["imputed"] = merged["close"].isna()
+    merged["close"] = merged["close"].ffill()
+    for col in ("open", "high", "low"):
+        merged[col] = merged[col].fillna(merged["close"])
+    merged["volume"] = merged["volume"].fillna(0).astype("int64")
+
+    anchor = max(0, int(fold.train_end) - 1)
+    ratio_k = float(nq_ohlcv["close"].iloc[anchor]) / float(merged["close"].iloc[anchor])
+    for col in price_cols:
+        merged[col] = merged[col].astype(float) * ratio_k
+
+    test_bundle = DataBundle(
+        ohlcv=merged,
+        aligned=bundle.aligned,
+        probs=bundle.probs,
+        emb=bundle.emb,
+        bar_label=bundle.bar_label,
+    )
+    test_frame = build_feature_frame(test_bundle, cfg, ffd_d=ffd_d)
+    valid_test = valid_positions(
+        test_frame.features.to_numpy(dtype=float),
+        test_frame.targets.to_numpy(dtype=float),
+        cfg.cv.lookback,
+    )
+    test_pos = np.intersect1d(fold.test_idx, valid_test)
+    if len(test_pos) == 0:
+        raise ValueError(f"Pliegue {fold.fold}: sin muestras válidas en el activo de test ({bundle.test_symbol})")
+
+    all_cols = list(test_frame.features.columns)
+    x_all = pd.DataFrame(
+        fold_data.feature_scaler.transform(test_frame.features.to_numpy(dtype=float)),
+        columns=all_cols,
+    )
+    x_test_scaled = x_all[fold_data.feature_names].to_numpy(dtype=np.float32)
+    y_test_std = fold_data.target_scaler.transform(test_frame.targets.to_numpy(dtype=float)).astype(np.float32)
+    return x_test_scaled, y_test_std, test_pos

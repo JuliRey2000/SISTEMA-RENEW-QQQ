@@ -115,6 +115,15 @@ class DataPaths:
     def processed_ohlcv(self) -> Path:
         return self.root / "processed" / "qqq_30min.parquet"
 
+    def raw_1m_dir(self, asset: str = "qqq") -> Path:
+        return self.root / "raw" / f"{asset.lower()}_1m"
+
+    def raw_30m_dir(self, asset: str = "qqq") -> Path:
+        return self.root / "raw" / f"{asset.lower()}_30min"
+
+    def processed_ohlcv_for(self, asset: str = "qqq") -> Path:
+        return self.root / "processed" / f"{asset.lower()}_30min.parquet"
+
     @property
     def news_ndx(self) -> Path:
         return self.root / "processed" / "news_ndx.parquet"

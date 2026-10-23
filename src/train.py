@@ -40,7 +40,7 @@ from src.evaluation.metrics import metrics_by_horizon
 from src.evaluation.purged_cv import FoldSplit, first_index_at_or_after, purged_walk_forward
 from src.features.dataset import HybridDataset, MixedBatchSampler, SyntheticBank, build_article_index, compute_candle_mean_cls
 from src.features.fracdiff import search_min_d
-from src.features.pipeline import FeatureFrame, FoldData, build_feature_frame, prepare_fold
+from src.features.pipeline import FeatureFrame, FoldData, build_feature_frame, prepare_fold, prepare_test_asset_fold
 from src.models.hybrid import build_model, count_parameters
 from src.models.losses import UncertaintyWeightedHuber
 from src.models.timegan import (
@@ -106,7 +106,12 @@ def _resumable(label: str, artifact: Path, fp: str) -> bool:
 def load_bundle(cfg: Config) -> DataBundle:
     if cfg.data.synthetic:
         return make_synthetic_bundle(cfg.data.synthetic_n_bars, cfg.data.synthetic_n_articles, cfg.data.synthetic_start, seed=cfg.train.seed, d_emb=cfg.model.d_emb)
-    return load_real_bundle(data_paths(cfg), cfg.data.get("emb_local_cache"))
+    return load_real_bundle(
+        data_paths(cfg),
+        cfg.data.get("emb_local_cache"),
+        train_symbol=str(cfg.data.symbol),
+        test_symbol=cfg.data.get("test_symbol"),
+    )
 
 
 def resolve_ffd(log_close: np.ndarray, train_end: int, cfg: Config, paths: DataPaths) -> dict:
@@ -204,22 +209,44 @@ def build_synthetic_bank(k: int, fold: FoldSplit, fold_data: FoldData, frame: Fe
     return SyntheticBank(x_num=seq[:, :L].astype(np.float32), y=y_std, anchor_pos=chosen.astype(np.int64))
 
 
-def run_fold(k: int, fold: FoldSplit, frame: FeatureFrame, cfg: Config, paths: DataPaths, art_idx, art_known, emb, mean_cls, device: str) -> dict:
+def run_fold(
+    k: int,
+    fold: FoldSplit,
+    frame: FeatureFrame,
+    cfg: Config,
+    paths: DataPaths,
+    art_idx,
+    art_known,
+    emb,
+    mean_cls,
+    device: str,
+    bundle: DataBundle | None = None,
+    ffd_d: float | None = None,
+) -> dict:
     fold_dir = paths.fold_dir(k)
     fold_dir.mkdir(parents=True, exist_ok=True)
     fold_data = prepare_fold(frame, fold, cfg)
+    if bundle is not None and bundle.test_ohlcv is not None:
+        x_test_scaled, y_test_std, test_pos = prepare_test_asset_fold(
+            frame, bundle.test_ohlcv, bundle, fold, fold_data, cfg, ffd_d=ffd_d
+        )
+    else:
+        x_test_scaled, y_test_std, test_pos = fold_data.x_scaled, fold_data.y_std, fold_data.test_pos
+
     ts = frame.grid["ts_close"]
     log_params_safe({
         "fold": k,
+        "train_symbol": bundle.train_symbol if bundle is not None else str(cfg.data.symbol),
+        "test_symbol": bundle.test_symbol if bundle is not None else str(cfg.data.get("test_symbol") or cfg.data.symbol),
         "train_start": ts.iloc[fold_data.train_pos[0]], "train_end": ts.iloc[fold_data.train_pos[-1]],
         "val_start": ts.iloc[fold_data.val_pos[0]], "val_end": ts.iloc[fold_data.val_pos[-1]],
-        "test_start": ts.iloc[fold_data.test_pos[0]], "test_end": ts.iloc[fold_data.test_pos[-1]],
-        "n_train": len(fold_data.train_pos), "n_val": len(fold_data.val_pos), "n_test": len(fold_data.test_pos),
+        "test_start": ts.iloc[test_pos[0]], "test_end": ts.iloc[test_pos[-1]],
+        "n_train": len(fold_data.train_pos), "n_val": len(fold_data.val_pos), "n_test": len(test_pos),
         "n_features": len(fold_data.feature_names), "features": ",".join(fold_data.feature_names),
     })
     # Diagnóstico: test_pos es test_idx ∩ valid, así que una barra interior descartada por un
     # NaN deja dos barras no adyacentes contiguas en la rotación del backtest. Solo se cuenta.
-    dropped_bars = len(fold.test_idx) - len(fold_data.test_pos)
+    dropped_bars = len(fold.test_idx) - len(test_pos)
     if dropped_bars:
         log.warning("Pliegue %d: %d de %d barras de test descartadas por ventana incompleta o target NaN; "
                     "las barras restantes no son contiguas en el backtest", k, dropped_bars, len(fold.test_idx))
@@ -234,8 +261,10 @@ def run_fold(k: int, fold: FoldSplit, frame: FeatureFrame, cfg: Config, paths: D
     bank = build_synthetic_bank(k, fold, fold_data, frame, cfg, paths, mean_cls, device) if cfg.gan.enabled else None
     L, M = cfg.cv.lookback, cfg.news.text_window
 
-    def make_dataset(positions, synthetic=None):
-        return HybridDataset(fold_data.x_scaled, fold_data.y_std, positions, art_idx, art_known, emb, L, M, synthetic=synthetic)
+    def make_dataset(positions, synthetic=None, x_arr=None, y_arr=None):
+        x_use = fold_data.x_scaled if x_arr is None else x_arr
+        y_use = fold_data.y_std if y_arr is None else y_arr
+        return HybridDataset(x_use, y_use, positions, art_idx, art_known, emb, L, M, synthetic=synthetic)
 
     n_syn = 0 if bank is None else len(bank.y)
     sampler = MixedBatchSampler(len(fold_data.train_pos), n_syn, cfg.train.batch_size, cfg.gan.rho, seed=cfg.train.seed + k)
@@ -248,7 +277,7 @@ def run_fold(k: int, fold: FoldSplit, frame: FeatureFrame, cfg: Config, paths: D
         loader_kwargs["persistent_workers"] = True
     train_loader = DataLoader(make_dataset(fold_data.train_pos, bank), batch_sampler=sampler, **loader_kwargs)
     val_loader = DataLoader(make_dataset(fold_data.val_pos), batch_size=cfg.train.batch_size * 2, shuffle=False, **loader_kwargs)
-    test_loader = DataLoader(make_dataset(fold_data.test_pos), batch_size=cfg.train.batch_size * 2, shuffle=False, **loader_kwargs)
+    test_loader = DataLoader(make_dataset(test_pos, x_arr=x_test_scaled, y_arr=y_test_std), batch_size=cfg.train.batch_size * 2, shuffle=False, **loader_kwargs)
 
     # Huella de la reanudación del modelo: config relevante, splits del pliegue,
     # datos numéricos y de texto hasta el final de validación, y el banco sintético
@@ -292,7 +321,7 @@ def run_fold(k: int, fold: FoldSplit, frame: FeatureFrame, cfg: Config, paths: D
 
     oos = pd.DataFrame({
         "fold": k,
-        "ts_close": ts.iloc[fold_data.test_pos].reset_index(drop=True),
+        "ts_close": ts.iloc[test_pos].reset_index(drop=True),
         "y1": y_raw[:, 0], "y65": y_raw[:, 1], "pred_h1": pred_raw[:, 0], "pred_h65": pred_raw[:, 1],
         "gate": test["gate"],
         "sigma_h1": float(fold_data.target_scaler.std[0]), "sigma_h65": float(fold_data.target_scaler.std[1]),
@@ -373,7 +402,12 @@ def main(argv: list[str] | None = None) -> str:
         fold_results = []
         for fold in folds:
             with mlflow.start_run(run_name=f"fold_{fold.fold}", nested=True):
-                fold_results.append(run_fold(fold.fold, fold, frame, cfg, paths, art_idx, art_known, bundle.emb, mean_cls, device))
+                fold_results.append(
+                    run_fold(
+                        fold.fold, fold, frame, cfg, paths, art_idx, art_known,
+                        bundle.emb, mean_cls, device, bundle=bundle, ffd_d=ffd["d"],
+                    )
+                )
 
         for name in fold_results[0]["metrics"]:
             values = np.array([r["metrics"][name] for r in fold_results], dtype=float)
