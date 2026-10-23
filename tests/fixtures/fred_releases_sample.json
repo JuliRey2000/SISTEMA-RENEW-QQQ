@@ -1,0 +1,9 @@
+{
+  "releases": [
+    {"id": 9, "name": "Advance Monthly Sales for Retail and Food Services", "press_release": true},
+    {"id": 10, "name": "Consumer Price Index", "press_release": true, "link": "http://www.bls.gov/cpi/"},
+    {"id": 46, "name": "Producer Price Index", "press_release": true, "link": "http://www.bls.gov/ppi/"},
+    {"id": 50, "name": "Employment Situation", "press_release": true, "link": "http://www.bls.gov/ces/"}
+  ]
+}
+
