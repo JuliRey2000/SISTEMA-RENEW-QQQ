@@ -1,0 +1,41 @@
+{
+  "copyright": "Copyright (c) 2024 The New York Times Company.",
+  "response": {
+    "meta": {"hits": 4},
+    "docs": [
+      {
+        "web_url": "https://www.nytimes.com/2024/06/12/business/economy/fed-interest-rates-inflation.html",
+        "abstract": "Federal Reserve officials left interest rates unchanged and projected one cut this year.",
+        "pub_date": "2024-06-12T18:05:12+0000",
+        "news_desk": "Business",
+        "section_name": "Business Day",
+        "headline": {"main": "Fed Holds Rates Steady as Inflation Slowly Cools"}
+      },
+      {
+        "web_url": "https://www.nytimes.com/2024/06/13/us/politics/senate-tariff-debate.html",
+        "abstract": "Lawmakers debated new tariff measures and the national debt ceiling.",
+        "pub_date": "2024-06-13T04:00:00+0000",
+        "news_desk": "Washington",
+        "section_name": "U.S.",
+        "headline": {"main": "Senate Debates Tariff Package"}
+      },
+      {
+        "web_url": "https://www.nytimes.com/2024/06/14/us/politics/campaign-trail-update.html",
+        "abstract": "Candidates visited swing states on Friday.",
+        "pub_date": "2024-06-14T15:30:00+0000",
+        "news_desk": "Politics",
+        "section_name": "U.S.",
+        "headline": {"main": "Campaign Trail Updates"}
+      },
+      {
+        "web_url": "https://www.nytimes.com/2024/06/15/arts/summer-movies.html",
+        "abstract": "A guide to summer cinema.",
+        "pub_date": "2024-06-15T14:00:00+0000",
+        "news_desk": "Culture",
+        "section_name": "Movies",
+        "headline": {"main": "Summer Movies Preview"}
+      }
+    ]
+  }
+}
+
