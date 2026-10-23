@@ -3,15 +3,17 @@
 
 data:
   root: ./data                 # raíz de datos persistentes (Drive en Colab)
-  provider: databento          # databento | alphavantage
-  symbol: NQ                   # serie de entrenamiento, validación, FFD, mRMR y TimeGAN
-  test_symbol: QQQ             # serie de evaluación y backtest OOS (null = usar el mismo symbol)
+  provider: alphavantage       # databento | alphavantage
+  symbol: QQQ                  # serie de entrenamiento, validación, FFD, mRMR y TimeGAN
+  test_symbol: null            # serie de evaluación y backtest OOS (null = usar el mismo symbol)
+  start: "2014-01-01"          # descarga y calentamiento
+  sample_start: "2015-01-01"   # primera vela que puede ser muestra de train/val/test
+  end: "2025-12-31"
   interval: 30min
-  start: "2015-01-01"
-  end: "2023-12-31"
+  intraday_intervals: [1min, 30min]
   bar_minutes: 30
   bar_label: auto              # auto | start | end: cómo etiqueta el proveedor la vela
-  request_sleep_s: 1.0         # espaciado entre llamadas a Alpha Vantage
+  request_sleep_s: 0.85        # espaciado entre llamadas a Alpha Vantage (<= 75 req/min)
   synthetic: false             # true -> bundle sintético en memoria (modo smoke)
   synthetic_n_bars: 3000
   synthetic_n_articles: 500
@@ -33,6 +35,29 @@ databento:
   qqq_end: "2026-09-30"
 
 news:
+  text_mode: title             # title | title_summary
+  switchover_date: "2024-01-01"
+  overlap_start: "2022-03-01"
+  categories: [company, macro]
+  k_company_in: 8
+  k_company_off: 32
+  k_macro_in: 4
+  k_macro_off: 16
+  fnspid:
+    start: "2014-12-01"
+    end: "2023-12-31"
+  av:
+    start: "2022-03-01"
+    end: "2025-12-31"
+    relevance_min: 0.25
+    requests_per_min: 75
+    topics: [economy_monetary, economy_macro, economy_fiscal, financial_markets, technology, earnings]
+  nyt:
+    start: "2014-12-01"
+    end: "2025-12-31"
+    news_desks: [Business, BusinessDay, Business Day, Financial, Economy, DealBook, Technology, Washington, Politics]
+    macro_keywords: [fed, federal reserve, interest rate, inflation, cpi, jobs report, payroll, unemployment, recession, gdp, treasury, yield, tariff, trade war, stimulus, debt ceiling, shutdown, stock market, wall street, nasdaq]
+  universe_top_n: 20           # top-N por peso proxy en cada mes
   hf_repo: Zihan1004/FNSPID
   hf_file: Stock_news/nasdaq_exteral_data.csv
   chunksize: 200000
@@ -54,7 +79,7 @@ features:
   news_halflife: 13
 
 cv:
-  n_folds: 5
+  n_folds: 7                   # test anual 2019..2025
   test_start: "2019-01-01"
   horizon_long: 65             # H
   lookback: 65                 # L

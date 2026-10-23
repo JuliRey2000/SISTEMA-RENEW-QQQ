@@ -121,12 +121,71 @@ class DataPaths:
     def raw_30m_dir(self, asset: str = "qqq") -> Path:
         return self.root / "raw" / f"{asset.lower()}_30min"
 
+    def raw_av_dir(self, asset: str = "qqq", interval: str = "1min") -> Path:
+        return self.root / "raw" / "av" / f"{asset.lower()}_{interval.lower()}"
+
+    @property
+    def raw_av_news_dir(self) -> Path:
+        return self.root / "raw" / "av_news"
+
+    @property
+    def raw_nyt_dir(self) -> Path:
+        return self.root / "raw" / "nyt"
+
+    @property
+    def raw_fomc_dir(self) -> Path:
+        return self.root / "raw" / "fomc"
+
+    @property
+    def raw_sec_dir(self) -> Path:
+        return self.root / "raw" / "sec"
+
+    @property
+    def raw_fred_dir(self) -> Path:
+        return self.root / "raw" / "fred"
+
     def processed_ohlcv_for(self, asset: str = "qqq") -> Path:
         return self.root / "processed" / f"{asset.lower()}_30min.parquet"
 
     @property
+    def processed_ohlcv_databento(self) -> Path:
+        return self.root / "processed" / "qqq_30min_databento.parquet"
+
+    @property
     def news_ndx(self) -> Path:
         return self.root / "processed" / "news_ndx.parquet"
+
+    @property
+    def news_company(self) -> Path:
+        return self.root / "processed" / "news_company.parquet"
+
+    @property
+    def news_macro(self) -> Path:
+        return self.root / "processed" / "news_macro.parquet"
+
+    @property
+    def news_all(self) -> Path:
+        return self.root / "processed" / "news_all.parquet"
+
+    @property
+    def news_av(self) -> Path:
+        return self.root / "processed" / "news_av.parquet"
+
+    @property
+    def news_overlap(self) -> Path:
+        return self.root / "processed" / "news_overlap.parquet"
+
+    @property
+    def events(self) -> Path:
+        return self.root / "processed" / "events.parquet"
+
+    @property
+    def ndx_weights(self) -> Path:
+        return self.root / "processed" / "ndx_weights_monthly.parquet"
+
+    @property
+    def news_universe(self) -> Path:
+        return self.root / "processed" / "news_universe.json"
 
     @property
     def news_aligned(self) -> Path:
@@ -135,6 +194,10 @@ class DataPaths:
     @property
     def emb_dir(self) -> Path:
         return self.root / "embeddings"
+
+    @property
+    def emb_overlap_dir(self) -> Path:
+        return self.root / "embeddings_overlap"
 
     @property
     def emb_cls(self) -> Path:

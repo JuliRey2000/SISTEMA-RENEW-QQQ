@@ -5,9 +5,14 @@ data:
   synthetic_n_bars: 3000
   synthetic_n_articles: 500
   synthetic_start: "2021-01-04"
+  sample_start: "2021-01-04"
 news:
   k_in: 4
   k_off: 8
+  k_company_in: 2
+  k_company_off: 4
+  k_macro_in: 2
+  k_macro_off: 4
   text_window: 5
 features:
   mrmr_k: 6

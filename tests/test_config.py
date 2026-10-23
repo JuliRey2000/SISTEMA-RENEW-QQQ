@@ -40,8 +40,71 @@ def test_data_paths_are_under_root(tmp_path):
     p = data_paths(cfg)
     assert p.root == Path(tmp_path)
     assert p.processed_ohlcv == Path(tmp_path) / "processed" / "qqq_30min.parquet"
+    assert p.processed_ohlcv_for("qqq") == Path(tmp_path) / "processed" / "qqq_30min.parquet"
+    assert p.raw_1m_dir("qqq") == Path(tmp_path) / "raw" / "qqq_1m"
+    assert p.raw_30m_dir("qqq") == Path(tmp_path) / "raw" / "qqq_30min"
+    assert p.raw_av_dir("QQQ", "1min") == Path(tmp_path) / "raw" / "av" / "qqq_1min"
+    assert p.raw_av_dir("qqq", "30min") == Path(tmp_path) / "raw" / "av" / "qqq_30min"
+    assert p.raw_av_news_dir == Path(tmp_path) / "raw" / "av_news"
+    assert p.raw_nyt_dir == Path(tmp_path) / "raw" / "nyt"
+    assert p.raw_fomc_dir == Path(tmp_path) / "raw" / "fomc"
+    assert p.raw_sec_dir == Path(tmp_path) / "raw" / "sec"
+    assert p.raw_fred_dir == Path(tmp_path) / "raw" / "fred"
+    assert p.news_company == Path(tmp_path) / "processed" / "news_company.parquet"
+    assert p.news_macro == Path(tmp_path) / "processed" / "news_macro.parquet"
+    assert p.news_all == Path(tmp_path) / "processed" / "news_all.parquet"
+    assert p.news_av == Path(tmp_path) / "processed" / "news_av.parquet"
+    assert p.news_overlap == Path(tmp_path) / "processed" / "news_overlap.parquet"
+    assert p.emb_overlap_dir == Path(tmp_path) / "embeddings_overlap"
+    assert p.events == Path(tmp_path) / "processed" / "events.parquet"
+    assert p.ndx_weights == Path(tmp_path) / "processed" / "ndx_weights_monthly.parquet"
+    assert p.news_universe == Path(tmp_path) / "processed" / "news_universe.json"
     assert p.fold_dir(3) == Path(tmp_path) / "artifacts" / "fold3"
     assert isinstance(cfg, Config)
+
+
+def test_phase0_default_and_smoke_config_keys():
+    cfg = load_config("configs/default.yaml")
+    assert cfg.data.provider == "alphavantage"
+    assert cfg.data.symbol == "QQQ"
+    assert cfg.data.test_symbol is None
+    assert cfg.data.start == "2014-01-01"
+    assert cfg.data.sample_start == "2015-01-01"
+    assert cfg.data.end == "2025-12-31"
+    assert cfg.data.interval == "30min"
+    assert cfg.data.intraday_intervals == ["1min", "30min"]
+    assert cfg.news.text_mode == "title"
+    assert cfg.news.switchover_date == "2024-01-01"
+    assert cfg.news.overlap_start == "2022-03-01"
+    assert cfg.news.categories == ["company", "macro"]
+    assert cfg.news.k_company_in == 8
+    assert cfg.news.k_company_off == 32
+    assert cfg.news.k_macro_in == 4
+    assert cfg.news.k_macro_off == 16
+    assert cfg.news.fnspid.start == "2014-12-01"
+    assert cfg.news.fnspid.end == "2023-12-31"
+    assert cfg.news.av.start == "2022-03-01"
+    assert cfg.news.av.end == "2025-12-31"
+    assert cfg.news.av.relevance_min == 0.25
+    assert cfg.news.av.requests_per_min == 75
+    assert "economy_monetary" in cfg.news.av.topics
+    assert cfg.news.nyt.start == "2014-12-01"
+    assert cfg.news.nyt.end == "2025-12-31"
+    assert "Business" in cfg.news.nyt.news_desks
+    assert "inflation" in cfg.news.nyt.macro_keywords
+    assert cfg.news.universe_top_n == 20
+    assert cfg.cv.n_folds == 7
+    assert cfg.cv.test_start == "2019-01-01"
+
+    smoke = load_config("configs/smoke.yaml")
+    assert smoke.news.k_company_in <= 4
+    assert smoke.news.k_company_off <= 8
+    assert smoke.news.k_macro_in <= 4
+    assert smoke.news.k_macro_off <= 8
+
+    env_example = Path(".env.example").read_text(encoding="utf-8")
+    for key in ("ALPHAVANTAGE_API_KEY", "NYT_API_KEY", "FRED_API_KEY", "SEC_USER_AGENT"):
+        assert key in env_example, f"Falta {key} en .env.example"
 
 
 def test_override_que_desciende_sobre_un_escalar_nombra_la_clave():
