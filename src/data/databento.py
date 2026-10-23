@@ -361,6 +361,16 @@ def main(argv: list[str] | None = None) -> list[DatabentoDownloadReport]:
             f"[{spec.name.upper()}] Meses descargados ahora: {len(rep.completed)} | "
             f"ya en caché: {len(rep.skipped)} | costo estimado: ${rep.estimated_cost_usd:.4f} USD"
         )
+        if not args.cost_only and spec.stype_in == "continuous" and list(paths.raw_1m_dir(spec.name).glob("*.parquet")):
+            from src.data.rolls import adjust_nq_directory
+
+            rolls_path = paths.root / "processed" / f"{spec.name}_rolls.parquet"
+            adjust_nq_directory(
+                raw_1m_dir=paths.raw_1m_dir(spec.name),
+                raw_30m_dir=paths.raw_30m_dir(spec.name),
+                rolls_out_parquet=rolls_path,
+                bar_minutes=int(cfg.data.bar_minutes),
+            )
         reports.append(rep)
     return reports
 

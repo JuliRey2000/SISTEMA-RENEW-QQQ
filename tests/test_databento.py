@@ -190,3 +190,33 @@ def test_load_real_bundle_loads_nq_train_and_qqq_test(tmp_path):
     assert float(bundle.test_ohlcv["close"].iloc[0]) == 375.0
     del bundle
 
+
+def test_detect_and_apply_causal_roll_adjustment_eliminates_roll_jump():
+    """El ajuste causal por razón elimina el salto a las 00:00 UTC del roll y es idempotente."""
+    from src.data.rolls import apply_causal_roll_adjustment, detect_quarterly_rolls
+
+    ts = pd.date_range("2023-03-14 23:55:00", "2023-03-15 00:05:00", freq="1min", tz="UTC")
+    n = len(ts)
+    prices = np.where(np.arange(n) < 5, 10000.0, 10150.0)
+    df = pd.DataFrame({
+        "ts_event": ts,
+        "open": prices,
+        "high": prices + 5.0,
+        "low": prices - 5.0,
+        "close": prices,
+        "volume": np.full(n, 50, dtype="int64"),
+        "symbol": "NQ.v.0",
+    })
+
+    rolls = detect_quarterly_rolls(df)
+    assert len(rolls) == 1
+    assert rolls["ts_event"].iloc[0] == pd.Timestamp("2023-03-15 00:00:00+00:00")
+    assert pytest.approx(rolls["step_ratio"].iloc[0]) == 1.015
+    assert pytest.approx(rolls["roll_factor"].iloc[0]) == 1.0 / 1.015
+
+    adj = apply_causal_roll_adjustment(df, rolls)
+    assert pytest.approx(adj["open"].iloc[5]) == float(adj["close"].iloc[4])
+    assert pytest.approx(adj["open_raw"].iloc[5]) == 10150.0
+    adj2 = apply_causal_roll_adjustment(adj, detect_quarterly_rolls(adj))
+    np.testing.assert_allclose(adj2["close"].to_numpy(), adj["close"].to_numpy())
+
