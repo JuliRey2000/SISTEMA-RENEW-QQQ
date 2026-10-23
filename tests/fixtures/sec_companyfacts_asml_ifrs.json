@@ -1,0 +1,22 @@
+{
+  "cik": 937966,
+  "entityName": "ASML HOLDING NV",
+  "facts": {
+    "ifrs-full": {
+      "NumberOfSharesOutstanding": {
+        "label": "Number of shares outstanding",
+        "units": {
+          "shares": [
+            {
+              "end": "2020-06-30",
+              "val": 419800000,
+              "form": "20-F",
+              "filed": "2020-07-15"
+            }
+          ]
+        }
+      }
+    }
+  }
+}
+

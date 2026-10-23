@@ -1,0 +1,34 @@
+{
+  "cik": 320193,
+  "entityName": "Apple Inc.",
+  "facts": {
+    "dei": {
+      "EntityCommonStockSharesOutstanding": {
+        "label": "Entity Common Stock, Shares Outstanding",
+        "units": {
+          "shares": [
+            {
+              "end": "2020-07-17",
+              "val": 4275634000,
+              "accn": "0000320193-20-000062",
+              "fy": 2020,
+              "fp": "Q3",
+              "form": "10-Q",
+              "filed": "2020-07-31"
+            },
+            {
+              "end": "2020-10-16",
+              "val": 17001802000,
+              "accn": "0000320193-20-000096",
+              "fy": 2020,
+              "fp": "FY",
+              "form": "10-K",
+              "filed": "2020-10-30"
+            }
+          ]
+        }
+      }
+    }
+  }
+}
+
