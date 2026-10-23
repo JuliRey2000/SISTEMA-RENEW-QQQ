@@ -14,7 +14,7 @@ SETUP_MD = """## Setup de Colab
 
 Monta Drive, instala dependencias y clona el repositorio. Si trabajas sin GitHub,
 copia el repo a `MyDrive/qqq_hybrid/repo` y ajusta `REPO_DIR`.
-La key `DATABENTO_API_KEY` se lee de los secretos de Colab (icono de la llave)."""
+Las keys (`ALPHAVANTAGE_API_KEY`, `NYT_API_KEY`, `FRED_API_KEY`, `SEC_USER_AGENT`) se leen de los secretos de Colab."""
 
 SETUP_CODE = '''import os, sys
 from pathlib import Path
@@ -33,7 +33,7 @@ if IN_COLAB:
         os.system(f"git clone {REPO_URL} {REPO_DIR}")
     os.chdir(REPO_DIR)
     os.system("pip install -q -r requirements.txt")
-    for secret_name in ("DATABENTO_API_KEY", "ALPHAVANTAGE_API_KEY"):
+    for secret_name in ("DATABENTO_API_KEY", "ALPHAVANTAGE_API_KEY", "NYT_API_KEY", "FRED_API_KEY", "SEC_USER_AGENT"):
         try:
             val = userdata.get(secret_name)
             if val:
@@ -51,7 +51,7 @@ sys.path.insert(0, str(Path.cwd()))
 print("Directorio:", Path.cwd(), "| config:", CONFIG)'''
 
 EXPLORATION_CELLS = [
-    new_markdown_cell("# Exploración: velas, noticias, FFD y mRMR\n\nCobertura de la rejilla RTH, distribución de noticias dentro y fuera de horario, curva de diferenciación fraccional y ranking mRMR sobre el primer pliegue."),
+    new_markdown_cell("# Exploración: velas, noticias (S=4 segmentos), FFD y mRMR\n\nCobertura de la rejilla RTH (2014–2025), distribución de noticias por fuente, categoría y segmento (`company_in`, `company_off`, `macro_in`, `macro_off`), curva de diferenciación fraccional y ranking mRMR sobre el primer pliegue."),
     new_markdown_cell(SETUP_MD),
     new_code_cell(SETUP_CODE),
     new_code_cell('''import numpy as np, pandas as pd, matplotlib.pyplot as plt
@@ -75,7 +75,7 @@ coverage = ohlcv.groupby(year).agg(velas=("close", "size"), imputadas=("imputed"
 coverage["imputadas_pct"] = 100 * coverage["imputadas"] / coverage["velas"]
 display(coverage)
 coverage["velas"].plot(kind="bar", title="velas por año"); plt.show()'''),
-    new_markdown_cell("## Noticias por vela: en horario vs fuera de horario\n\nEl segmento `off` agrupa premercado, post-cierre, fines de semana, festivos y filas con fecha sin hora (`time_known = 0`)."),
+    new_markdown_cell("## Noticias por vela: 4 segmentos (`company_in`, `company_off`, `macro_in`, `macro_off`)\n\nLos segmentos `*_off` agrupan premercado, post-cierre, fines de semana, festivos y filas con fecha sin hora (`time_known = 0`, regla D7: `23:59:59 ET` de la fecha $D$)."),
     new_code_cell('''aligned = bundle.aligned
 per_bar = aligned.groupby(["ts_close", "segment"]).size().unstack("segment").fillna(0)
 print("Artículos por segmento:", aligned["segment"].value_counts().to_dict())
@@ -83,10 +83,20 @@ print("Fracción con hora conocida:", round(float(aligned["time_known"].mean()),
 display(per_bar.describe())
 hour_et = aligned["ts_utc"].dt.tz_convert("America/New_York").dt.hour
 hour_et[aligned["time_known"] == 1].value_counts().sort_index().plot(kind="bar", title="hora ET de publicación (hora conocida)"); plt.show()
-if not cfg.data.synthetic:
+if not cfg.data.synthetic and paths.news_ndx.exists():
     news = pd.read_parquet(paths.news_ndx, columns=["article_id", "publisher"])
     merged = aligned.merge(news, on="article_id")
     display(merged.groupby("publisher")["time_known"].agg(["size", "mean"]).sort_values("size", ascending=False).head(15))'''),
+    new_markdown_cell("## Cobertura de noticias por fuente, categoría y año\n\nEmpalme de `company` (`fnspid` hasta 2023-12 y `av` desde 2024-01) y cobertura continua de `macro` (`nyt` + `fomc`)."),
+    new_code_cell('''aligned_cov = bundle.aligned.copy()
+aligned_cov["year"] = aligned_cov["ts_utc"].dt.tz_convert("America/New_York").dt.year
+by_source_year = aligned_cov.groupby(["year", "source"]).size().unstack("source", fill_value=0)
+by_category_year = aligned_cov.groupby(["year", "category"]).size().unstack("category", fill_value=0)
+print("Artículos por año y fuente:")
+display(by_source_year)
+print("Artículos por año y categoría:")
+display(by_category_year)
+by_category_year.plot(kind="bar", stacked=True, title="artículos por año y categoría"); plt.show()'''),
     new_markdown_cell("## Diferenciación fraccional: curva de d contra p-valor ADF y correlación\n\nSe estima sobre el tramo de entrenamiento del pliegue 1 para evitar fuga."),
     new_code_cell('''test_start = first_index_at_or_after(frame.grid["ts_close"], cfg.cv.test_start)
 folds = purged_walk_forward(len(frame.features), test_start, cfg.cv.n_folds, cfg.cv.horizon_long, cfg.cv.val_frac)
@@ -102,10 +112,10 @@ print("Seleccionadas:", fold0.feature_names)
 ranking = mrmr_select(pd.DataFrame(fold0.feature_scaler.transform(frame_ffd.features.to_numpy(float)), columns=frame_ffd.features.columns).iloc[fold0.train_pos],
                       frame_ffd.targets.iloc[fold0.train_pos].to_numpy(float), k=len(frame_ffd.features.columns))
 display(pd.DataFrame({"orden": range(1, len(ranking) + 1), "feature": ranking}))'''),
-    new_markdown_cell("## Ejemplo de alineación\n\nCinco artículos con su vela asignada. La vela siempre cierra después de la publicación."),
-    new_code_cell('''sample = aligned.sample(5, random_state=0).copy()
+    new_markdown_cell("## Ejemplo de alineación\n\nCinco artículos con su vela asignada. La vela siempre cierra después de la publicación (`ts_effective < ts_close`)."),
+    new_code_cell('''sample = aligned.sample(min(5, len(aligned)), random_state=0).copy()
 sample["ts_et"] = sample["ts_utc"].dt.tz_convert("America/New_York")
-display(sample[["article_id", "ts_et", "ts_close", "segment", "time_known"]])
+display(sample[["article_id", "ts_et", "ts_close", "category", "source", "segment", "time_known", "entity_weight"]])
 assert (aligned["ts_utc"] < aligned["ts_close"]).all()'''),
 ]
 

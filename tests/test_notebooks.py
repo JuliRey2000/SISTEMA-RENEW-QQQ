@@ -25,9 +25,18 @@ def test_exploration_notebook_is_valid_and_complete():
     nb = build_exploration()
     nbformat.validate(nb)
     src = _sources(nb)
-    for needle in ("drive.mount", "pip install -q -r requirements.txt", "search_min_d", "mrmr_select", "segment", "time_known", "imputed"):
+    for needle in (
+        "drive.mount",
+        "pip install -q -r requirements.txt",
+        "search_min_d",
+        "mrmr_select",
+        "segment",
+        "time_known",
+        "imputed",
+        "by_source_year",
+        "by_category_year",
+    ):
         assert needle in src, needle
-    # R17: verificar MLFLOW_ALLOW_FILE_STORE en la celda de setup
     assert "MLFLOW_ALLOW_FILE_STORE" in _first_code_cell(nb).source
 
 
@@ -37,7 +46,6 @@ def test_validation_notebook_is_valid_and_complete():
     src = _sources(nb)
     for needle in ("mlflow.search_runs", "parentRunId", "oos_predictions", "run_backtest", "gate", "gan_pca"):
         assert needle in src, needle
-    # R17: verificar MLFLOW_ALLOW_FILE_STORE en la celda de setup
     assert "MLFLOW_ALLOW_FILE_STORE" in _first_code_cell(nb).source
 
 
@@ -46,11 +54,6 @@ def test_validation_notebook_is_valid_and_complete():
     [("exploration.ipynb", build_exploration), ("validation.ipynb", build_validation)],
 )
 def test_los_ipynb_versionados_coinciden_con_los_que_genera_el_modulo(nombre, builder):
-    """R41: un notebook editado a mano y no regenerado deja de coincidir y el test falla.
-
-    Se comparan tipo y fuente de cada celda; los `id` que nbformat asigna al azar se
-    ignoran porque cambian en cada generación sin que cambie el contenido.
-    """
     path = NOTEBOOKS_DIR / nombre
     assert path.exists(), f"falta el notebook versionado {path}"
     versionado = nbformat.read(path, as_version=4)

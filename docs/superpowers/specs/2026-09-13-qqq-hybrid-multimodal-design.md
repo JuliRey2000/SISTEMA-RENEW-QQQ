@@ -1,7 +1,9 @@
 # Sistema híbrido multimodal para predicción de retornos de QQQ
 
+> **Nota de actualización (2026-10-23):** Para la arquitectura de datos, el activo único `QQQ` (`2014-01-01` a `2025-12-31`, muestras efectivas `2015-01-01`–`2025-12-31`), la ingesta de precios desde Alpha Vantage validada contra Databento, el universo dinámico $U$ con pesos SEC `companyfacts`, el corpus multi-fuente (`FNSPID` + `Alpha Vantage NEWS_SENTIMENT` + `NYT Archive` + `FOMC` + calendario de eventos `FRED/SEC`), la regla causal `D7` para artículos sin hora y la generalización a $S = 4$ segmentos (`company_in`, `company_off`, `macro_in`, `macro_off`), prevalece la especificación `docs/superpowers/specs/2026-10-23-alpha-vantage-qqq-y-noticias.md`.
+
 Fecha: 2026-09-13
-Estado: diseño aprobado por secciones en conversación; pendiente de revisión escrita.
+Estado: diseño aprobado por secciones en conversación; actualizado por `2026-10-23-alpha-vantage-qqq-y-noticias.md`.
 
 ## 1. Objetivo
 

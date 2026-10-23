@@ -1,29 +1,33 @@
-# Sistema híbrido multimodal para predicción de retornos de QQQ
+# Sistema híbrido multimodal para predicción de retornos de QQQ (2015–2025)
 
-Predicción del retorno logarítmico de QQQ a la siguiente vela de 30 minutos (`y1`) y a
-5 sesiones (`y65`, 65 velas RTH) con un modelo multitarea que fusiona una rama temporal
+Predicción del retorno logarítmico de **QQQ** a la siguiente vela de 30 minutos (`y1`) y a
+5 sesiones (`y65`, 65 velas RTH) en el periodo **2015–2025** (con calentamiento de indicadores y
+FFD desde 2014-01-01) mediante un modelo multitarea que fusiona una rama temporal
 (Temporal Fusion Transformer con Redes de Selección de Variables) y una rama semántica
-(FinBERT sobre noticias de FNSPID alineadas a la vela exacta), mediante atención cruzada
-Text-Time con compuerta. La validación es walk-forward purgada con embargo, y un TimeGAN
-condicional con crítico WGAN-GP inyecta shocks sintéticos como regularización. Todo el
-entrenamiento se registra en MLflow.
+(FinBERT congelado sobre titulares alineados causalmente en $S = 4$ segmentos: `company_in`,
+`company_off`, `macro_in`, `macro_off` ponderados por capitalización proxy del Nasdaq-100),
+mediante atención cruzada Text-Time con compuerta. La validación es walk-forward purgada con
+embargo (5 pliegues OOS en 2022–2025), y un TimeGAN condicional con crítico WGAN-GP inyecta
+shocks sintéticos como regularización. Todo el entrenamiento se registra en MLflow.
 
-Diseño completo: `docs/superpowers/specs/2026-09-13-qqq-hybrid-multimodal-design.md`.
-Plan de implementación: `docs/superpowers/plans/2026-09-13-qqq-hybrid-multimodal.md`.
+- **Especificación de datos y periodo 2015–2025**: `docs/superpowers/specs/2026-10-23-alpha-vantage-qqq-y-noticias.md`.
+- **Especificación de arquitectura base**: `docs/superpowers/specs/2026-09-13-qqq-hybrid-multimodal-design.md`.
 
 ## Estructura
 
 ```
-configs/      default.yaml (todos los hiperparámetros), colab.yaml, smoke.yaml
-notebooks/    exploration.ipynb, validation.ipynb (generados por build_notebooks.py)
-src/data/     Alpha Vantage, calendario RTH, FNSPID, alineación, embeddings FinBERT
-src/features/ FFD, indicadores, features de noticias, mRMR, targets, dataset, pipeline
-src/models/   TFT, rama de texto, fusión TTCA, cabezales, pérdidas, TimeGAN, trainer
-src/evaluation/  purged walk-forward, métricas
-src/backtesting/ señal por umbral y motor de P&L
+configs/          default.yaml (2014–2025, QQQ único, S=4), colab.yaml, smoke.yaml
+notebooks/        exploration.ipynb, validation.ipynb (generados por build_notebooks.py)
+reports/          informes de validación y auditoría por fase (Fases 0 a 9)
+src/data/         alphavantage, ohlcv_loader, universe, fnspid, av_news, nyt, fomc,
+                  events, corpus, alignment, embeddings, calendar, synthetic
+src/features/     FFD, indicadores, features de noticias (16 cols, S=4), mRMR, targets, dataset, pipeline
+src/models/       TFT, rama de texto (S=4 + log-weight), fusión TTCA, cabezales, pérdidas, TimeGAN, trainer
+src/evaluation/   purged walk-forward, métricas
+src/backtesting/  señal por umbral y motor de P&L
 src/visualization/ figuras y utilidades MLflow
-src/train.py  entrypoint con el Run de MLflow
-tests/        pytest en CPU con datos sintéticos
+src/train.py      entrypoint con el Run de MLflow
+tests/            pytest en CPU sin red (con fixtures en tests/fixtures/)
 ```
 
 ## Instalación local (tests y smoke)
@@ -36,93 +40,54 @@ py -3.14 -m venv .venv
 .venv/Scripts/python.exe -m src.train --config configs/smoke.yaml
 ```
 
-El modo smoke genera datos sintéticos y ejecuta el pipeline completo en CPU en menos de un
-minuto. Sus runs quedan en `data/smoke/mlruns`.
+El modo smoke genera datos sintéticos con los 4 segmentos (`company_in`, `company_off`, `macro_in`,
+`macro_off`) y ejecuta el pipeline completo en CPU en menos de un minuto. Sus runs quedan en `data/smoke/mlruns`.
 
-## Runbook en Google Colab Pro
+## Runbook completo (2015–2025)
 
-1. El repositorio vive en `https://github.com/JuliRey2000/SISTEMA-RENEW-QQQ.git`; la celda de setup lo clona sola. Sin GitHub, copia la carpeta a `MyDrive/qqq_hybrid/repo` y ajusta `REPO_DIR`.
-2. En Colab, guarda tu key de Databento en Secretos (icono de la llave) como `DATABENTO_API_KEY`.
-3. Ejecuta la celda de setup de cualquiera de los notebooks (monta Drive, clona, instala).
-4. Lanza las etapas en orden desde una celda con `!`:
+1. Configura tus variables en `.env` (o en Secretos de Colab):
+   - `ALPHAVANTAGE_API_KEY` (Alpha Vantage Premium, 75 req/min)
+   - `NYT_API_KEY` (NYT Archive API, gratuita)
+   - `FRED_API_KEY` (FRED API, gratuita)
+   - `SEC_USER_AGENT` (`Nombre Apellido email@dominio.com`, obligatorio para `data.sec.gov`)
+   - `DATABENTO_API_KEY` (opcional, para referencia cruzada)
+2. Ejecuta las etapas en este orden estricto:
 
-| Paso | Comando | Salida en `MyDrive/qqq_hybrid/` | Tiempo estimado |
-|---|---|---|---|
-| Costo (opcional) | `python -m src.data.databento --config configs/colab.yaml --cost-only` | Consulta gratuita en USD antes de bajar | 5 s |
-| Precios 1m + 30m | `python -m src.data.databento --config configs/colab.yaml` | `raw/nq_1m/`, `raw/nq_30min/` (2015–2026) y `raw/qqq_1m/`, `raw/qqq_30min/` (2018–2026) | 1 a 2 min |
-| Rejilla RTH | `python -m src.data.ohlcv_loader --config configs/colab.yaml` | `processed/nq_30min.parquet` (train) y `processed/qqq_30min.parquet` (test OOS) | 1 min |
-| FNSPID | `python -m src.data.fnspid --config configs/colab.yaml` | `processed/news_ndx.parquet` | 30 a 60 min (22 GB) |
-| Alineación | `python -m src.data.alignment --config configs/colab.yaml` | `processed/news_aligned.parquet` | 1 min |
-| Embeddings | `python -m src.data.embeddings --config configs/colab.yaml` | `embeddings/cls_fp16.npy`, `probs.parquet` | 20 min (A100) a 2 h (T4) |
-| Entrenamiento | `python -m src.train --config configs/colab.yaml` | `artifacts/`, `mlruns/` (entrena en `NQ`, evalúa OOS en `QQQ`) | 1 a 3 h |
+| Orden | Etapa | Comando | Salida principal | Llamadas AV | Tiempo estimado |
+|---:|---|---|---|---:|---|
+| 1 | **Sonda AV News** | `python -m src.data.av_news --config configs/default.yaml --probe` | `reports/av_news_probe.md` (verifica inicio $\ge$ 2022-03) | 2 | 5 s |
+| 2 | **Precios QQQ (AV)** | `python -m src.data.alphavantage --config configs/default.yaml --intervals 1min,30min,daily` | `raw/qqq/{1min,30min,daily}/` (2014–2025) | ~289 (144 + 144 + 1) | 4–5 min |
+| 3 | **Rejilla RTH y Validación** | `python -m src.data.ohlcv_loader --config configs/default.yaml --source av_1m` <br> `python -m src.data.alphavantage --config configs/default.yaml --validate` | `processed/qqq_30min.parquet` <br> `reports/qqq_av_validation.md` | 0 | 2 min |
+| 4 | **Universo $U$ y Pesos** | `python -m src.data.universe --config configs/default.yaml` | `processed/ndx_weights_monthly.parquet`, `processed/news_universe.json`, `reports/universe.md` | ~82 (41 tickers $\times$ 2) | 2–3 min |
+| 5 | **FNSPID (2014-12..2023-12)** | `python -m src.data.fnspid --config configs/default.yaml` | `processed/news_ndx.parquet`, `reports/fnspid_audit.md` | 0 | 30–60 min |
+| 6 | **AV News (2022-03..2025-12)** | `python -m src.data.av_news --config configs/default.yaml` | `processed/news_av.parquet`, `reports/av_news.md` | ~3 000 – 8 000 | 1–2 h (a 75 req/min) |
+| 7 | **Noticias Macro: NYT** | `python -m src.data.nyt --config configs/default.yaml` | `raw/nyt/*.json`, `reports/macro_news.md` | 0 | 15–20 min (133 meses) |
+| 8 | **Noticias Macro: FOMC** | `python -m src.data.fomc --config configs/default.yaml` | `raw/fomc/*.html`, `reports/macro_news.md` | 0 | 1–2 min (180 docs) |
+| 9 | **Calendario de Eventos** | `python -m src.data.events --config configs/default.yaml` | `processed/events.parquet`, `reports/events.md` | 0 | 1–2 min |
+| 10 | **Corpus Unificado y Solape** | `python -m src.data.corpus --config configs/default.yaml` | `processed/news_all.parquet`, `processed/news_overlap.parquet`, `reports/news_overlap.md` | 0 | 1 min |
+| 11 | **Alineación Causal (D7)** | `python -m src.data.alignment --config configs/default.yaml` | `processed/news_aligned.parquet` | 0 | 1 min |
+| 12 | **Embeddings FinBERT** | `python -m src.data.embeddings --config configs/default.yaml` | `embeddings/{cls_fp16.npy,probs.parquet}` y `embeddings_overlap/` | 0 | 15–30 min (GPU, `max_tokens=64`) |
+| 13 | **Entrenamiento Walk-Forward** | `python -m src.train --config configs/default.yaml` | `artifacts/`, `mlruns/` (5 pliegues OOS 2022–2025) | 0 | 1–3 h (GPU) |
 
-Al empezar el entrenamiento, `embeddings/cls_fp16.npy` se copia una vez al disco local de la
-sesión (`data.emb_local_cache`, `/content/emb_cache` en `colab.yaml`) y se mapea desde ahí: cada
-muestra lo indexa en cientos de filas al azar, y leerlas por Drive FUSE en cada acceso dominaría
-el tiempo de una época. Con `emb_local_cache: null` se mapea directamente desde `data.root`.
+### Notas sobre caché y reanudación
 
-Cada etapa es reanudable. `train.py` reutiliza el modelo y el GAN ya entrenados de un pliegue
-solo si el marcador `.done` del artefacto guarda exactamente la huella sha256 con la que se
-generó. Esa huella cubre los datos, el corte temporal del pliegue, las features seleccionadas y
-los parámetros relevantes: si cambia cualquiera de ellos, o si falta el marcador, el pliegue se
-reentrena entero desde cero.
+- Al empezar el entrenamiento en Colab (`configs/colab.yaml`), `embeddings/cls_fp16.npy` se copia una vez al disco local (`/content/emb_cache`) y se mapea desde ahí.
+- Cada etapa es idempotente y reanudable. `train.py` reutiliza `artifacts/ffd.json`, `features/candle_mean_cls.npy`, `timegan.pt` y `model_best.pt` solo si el marcador `.done` coincide con la huella `sha256` que incluye datos, pliegues, $S = 4$, `text_mode`, `news_k` y `art_weight`.
+- Ablación sin inyección sintética: `python -m src.train --config configs/default.yaml gan.enabled=false`.
 
-Con el mismo mecanismo se cachea `artifacts/ffd.json`, el `d` de la diferenciación fraccional estimado sobre el entrenamiento del pliegue 1.
-Y `features/candle_mean_cls.npy`, las medias `[CLS]` por vela que condicionan el GAN, que se recalculan si cambian `k_in`, `k_off` o los embeddings.
-Ambos viven en la misma raíz persistente que los pliegues, así que una sesión de Colab cortada continúa donde la dejaste.
-
-Ablación sin inyección sintética: `python -m src.train --config configs/colab.yaml gan.enabled=false`.
-
-Para ver MLflow en Colab con un túnel, ejecuta:
-
-```
-!MLFLOW_ALLOW_FILE_STORE=true mlflow ui --backend-store-uri /content/drive/MyDrive/qqq_hybrid/mlruns
-```
-
-o sincroniza la carpeta `mlruns/` a tu máquina y ejecuta en Windows PowerShell:
+Para inspeccionar MLflow en Windows PowerShell:
 
 ```powershell
-$env:MLFLOW_ALLOW_FILE_STORE = "true"; mlflow ui --backend-store-uri ./mlruns
+$env:MLFLOW_ALLOW_FILE_STORE = "true"; mlflow ui --backend-store-uri ./data/mlruns
 ```
-
-o en Git Bash / Linux:
-
-```bash
-MLFLOW_ALLOW_FILE_STORE=true mlflow ui --backend-store-uri ./mlruns
-```
-
-MLflow 3.16 puso el disk store en modo mantenimiento; el proyecto lo mantiene porque los runs residen en Drive.
 
 ## Metodología en breve
 
-- **Alineación intradiaria.** Cada artículo va a la primera vela cuyo cierre es posterior a su
-  publicación. Segmento `in` si cae dentro de la vela (9:30 a 16:00 ET), `off` en cualquier
-  otro caso. Las filas sin hora se marcan `time_known = 0`. Invariante: `ts_utc < ts_close`.
-- **FFD.** `w_0 = 1`, `w_k = -w_{k-1} (d - k + 1) / k`, truncado en `|w_k| < 1e-4`; se elige el
-  mínimo `d` con ADF `p < 0.05` sobre el entrenamiento del pliegue 1.
-- **mRMR FCQ.** Relevancia por estadístico F (máximo sobre ambos horizontes), redundancia por
-  correlación absoluta media, selección iterativa por cociente.
-- **Purga y embargo.** `train_end = test_start - 2H`; validación interna con purga de `H`.
-- **TFT.** Embedding por variable, VSN con pesos softmax, LSTM causal, atención interpretable.
-- **Texto.** `alpha = softmax(w^T tanh(W e) + beta * time_known)`, `E = sum alpha_k e_k`, embedding
-  de segmento y de posición.
-- **TTCA.** `Q = W_Q H`, `K = W_K T`, `V = W_V T`, `g = sigmoid(W_g [H; C])`, `F = LN(H + g * C)`.
-- **MTL.** `L = sum_h [exp(-s_h) w_h Huber + s_h / 2]`, muestras sintéticas con `lambda_syn`.
-- **TimeGAN cWGAN-GP.** Autoencoder, supervisor, generador y crítico GRU; penalización de
-  gradiente `lambda_GP = 10`; condición = medias `[CLS]` in/off + decil de volatilidad; los
-  shocks se muestrean en el decil superior e inyectan al 15 % de cada lote.
-- **Backtest.** Señal `+1/-1/0` por umbral sobre `y_hat / sigma`, exposición solapada para `h65`,
-  1 pb por unidad de rotación, Sharpe con `sqrt(13 * 252)`.
-
-## Notas de compatibilidad
-
-- Windows: usa rutas simples para `mlflow.tracking_uri` (sin `file:`), como en `smoke.yaml`.
-- pandas 2.2 (Colab) y 3.x (local) son compatibles; los timestamps se convierten con
-  `.dt.as_unit("ns")` antes de pasar a enteros.
-- La penalización de gradiente del crítico desactiva cuDNN en ese forward porque la GRU de
-  cuDNN no admite doble backward.
-
-## Fuera de alcance
-
-GradNorm, fine-tuning de FinBERT, covariables estáticas, membresía histórica del NDX por
-fecha, extended hours y ejecución en vivo.
+- **Alineación intradiaria y Regla D7.** Si `time_known == 1`, `ts_effective = ts_utc`. Si `time_known == 0` (solo fecha $D$ en ET), `ts_effective = D 23:59:59 ET`: un artículo sin hora nunca contamina las velas RTH de la sesión $D$ y entra en el bucket `off` previo a la sesión $D+1$. Segmentos $S = 4$: `company_in`, `company_off`, `macro_in`, `macro_off`.
+- **Ponderación por capitalización proxy.** Los artículos de `company` llevan `entity_weight` derivado de acciones en circulación causales (`filed <= fin_de_mes` en SEC `companyfacts`) $\times$ precio ajustado mensual sobre los candidatos del Nasdaq-100 (`macro` lleva peso `1.0`).
+- **FFD.** `w_0 = 1`, `w_k = -w_{k-1} (d - k + 1) / k`, truncado en `|w_k| < 1e-4`; se elige el mínimo `d` con ADF `p < 0.05` sobre el entrenamiento del pliegue 1.
+- **mRMR FCQ.** Relevancia por estadístico F (máximo sobre ambos horizontes), redundancia por correlación absoluta media, selección iterativa por cociente.
+- **Purga, embargo y `sample_start`.** El año 2014 calienta indicadores y FFD; `prepare_fold` filtra `train_pos`, `val_pos` y `test_pos` a `ts_close >= 2015-01-01`. `train_end = test_start - 2H`; validación interna con purga de `H`.
+- **Rama de texto ($S = 4$).** `alpha = softmax(w^T tanh(W e) + beta * time_known + gamma * log(weight))`, `E = sum alpha_k e_k`, `seg_emb = nn.Embedding(4, d_model)` y `pos_emb`.
+- **TTCA y MTL.** `Q = W_Q H`, `K = W_K T`, `V = W_V T`, `g = sigmoid(W_g [H; C])`, `F = LN(H + g * C)`. Pérdida Huber con pesos de incertidumbre de Kendall (`lambda_syn` para muestras sintéticas).
+- **TimeGAN cWGAN-GP.** Condición formada por las 4 medias `[CLS]` proyectadas por segmento más el one-hot del decil de volatilidad realizada (`rvol_65`).
