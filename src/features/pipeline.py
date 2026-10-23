@@ -2,7 +2,8 @@
 
 Por pliegue: el escalador de features y el `TargetScaler` se ajustan solo
 con las filas de entrenamiento; mRMR se ajusta solo con entrenamiento; las
-posiciones válidas exigen ventana completa sin NaN y targets definidos.
+posiciones válidas exigen ventana completa sin NaN, targets definidos y
+`ts_close >= data.sample_start` (permitiendo calentamiento previo de indicadores y FFD).
 """
 from __future__ import annotations
 
@@ -62,6 +63,12 @@ class FoldData:
 def prepare_fold(frame: FeatureFrame, fold: FoldSplit, cfg: Config) -> FoldData:
     all_cols = list(frame.features.columns)
     valid = valid_positions(frame.features.to_numpy(dtype=float), frame.targets.to_numpy(dtype=float), cfg.cv.lookback)
+    sample_start = cfg.data.get("sample_start") if hasattr(cfg, "data") else None
+    if sample_start:
+        min_ts = pd.Timestamp(sample_start)
+        min_ts = min_ts.tz_localize("America/New_York") if min_ts.tzinfo is None else min_ts.tz_convert("America/New_York")
+        ts_ok = np.flatnonzero((frame.grid["ts_close"] >= min_ts).to_numpy())
+        valid = np.intersect1d(valid, ts_ok)
     train_pos = np.intersect1d(fold.train_idx, valid)
     val_pos = np.intersect1d(fold.val_idx, valid)
     test_pos = np.intersect1d(fold.test_idx, valid)
@@ -79,10 +86,14 @@ def prepare_fold(frame: FeatureFrame, fold: FoldSplit, cfg: Config) -> FoldData:
         feature_names=selected,
         x_scaled=x_all[selected].to_numpy(dtype=np.float32),
         y_std=y_std,
-        train_pos=train_pos, val_pos=val_pos, test_pos=test_pos,
-        feature_scaler=scaler, target_scaler=target_scaler,
+        train_pos=train_pos,
+        val_pos=val_pos,
+        test_pos=test_pos,
+        feature_scaler=scaler,
+        target_scaler=target_scaler,
         ret_col=selected.index("ret_1"),
-        ret_mean=float(scaler.mean_[ret_all]), ret_std=float(scaler.scale_[ret_all]),
+        ret_mean=float(scaler.mean_[ret_all]),
+        ret_std=float(scaler.scale_[ret_all]),
     )
 
 
@@ -95,24 +106,7 @@ def prepare_test_asset_fold(
     cfg: Config,
     ffd_d: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Prepara las matrices `(x_test_scaled, y_test_std, test_pos)` sobre el activo de test (p. ej. QQQ).
-
-    Garantía anti-lookahead y de escala:
-    1. Todos los estimadores (`ffd_d`, `feature_scaler`, `mrmr_select`, `target_scaler`) provienen
-       exclusivamente del tramo de entrenamiento del activo primario (NQ) en `fold_data`.
-    2. Para que `ffd_logclose` no sufra un desplazamiento de escala por la diferencia de nivel nominal
-       entre NQ (~15 000) y QQQ (~375), los precios de QQQ se multiplican por la razón fija
-       `R_k = close_NQ[anchor] / close_QQQ[anchor]` medida en `anchor = fold.train_end - 1`
-       (estrictamente antes de la purga/embargo de `2H` barras y del inicio del test).
-    3. Multiplicar OHLC por la constante `R_k` deja idénticos todos los retornos (`y1`, `y65`,
-       `ret_1..13`) y todos los indicadores relativos (`rsi`, `macd_diff`, `bb`, `atr_14_rel`,
-       `ema_ratio`, `hl_range`, `vwap_dev`, `overnight_gap`), al tiempo que alinea el nivel de
-       `log(close)` con el del escalador de entrenamiento sin usar ningún dato futuro.
-    4. Si `test_ohlcv` empieza después que `frame_train.grid` (p. ej. XNAS.ITCH en 2018-05 vs 2015-01),
-       el tramo previo a la primera barra de QQQ (que queda años antes de `test_start`) se rellena
-       hacia atrás con NQ escalado al primer precio de QQQ para que la ventana de convolución FFD
-       esté completa desde la primera sesión de QQQ.
-    """
+    """Prepara las matrices `(x_test_scaled, y_test_std, test_pos)` sobre el activo de test."""
     price_cols = ["open", "high", "low", "close"]
     grid_full = frame_train.grid[["ts_close", "session_date", "bar_in_session", "bars_in_session"]].copy()
     nq_ohlcv = bundle.ohlcv.reset_index(drop=True)
@@ -132,7 +126,6 @@ def prepare_test_asset_fold(
         merged.loc[: first_idx - 1, "volume"] = nq_ohlcv.loc[: first_idx - 1, "volume"].to_numpy(dtype="int64")
         merged.loc[: first_idx - 1, "imputed"] = False
 
-    # Relleno causal hacia adelante por si hubiera algún hueco puntual posterior a first_idx
     merged["imputed"] = merged["close"].isna()
     merged["close"] = merged["close"].ffill()
     for col in ("open", "high", "low"):
@@ -157,6 +150,12 @@ def prepare_test_asset_fold(
         test_frame.targets.to_numpy(dtype=float),
         cfg.cv.lookback,
     )
+    sample_start = cfg.data.get("sample_start") if hasattr(cfg, "data") else None
+    if sample_start:
+        min_ts = pd.Timestamp(sample_start)
+        min_ts = min_ts.tz_localize("America/New_York") if min_ts.tzinfo is None else min_ts.tz_convert("America/New_York")
+        ts_ok = np.flatnonzero((test_frame.grid["ts_close"] >= min_ts).to_numpy())
+        valid_test = np.intersect1d(valid_test, ts_ok)
     test_pos = np.intersect1d(fold.test_idx, valid_test)
     if len(test_pos) == 0:
         raise ValueError(f"Pliegue {fold.fold}: sin muestras válidas en el activo de test ({bundle.test_symbol})")

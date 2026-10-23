@@ -1,9 +1,11 @@
 """Bundle de datos: sintético en memoria (modo smoke) o real desde data_root.
 
 El bundle sintético genera un paseo aleatorio OHLCV sobre una rejilla NYSE
-real, artículos con timestamps uniformes (20 % a medianoche UTC, hora
-desconocida), probabilidades Dirichlet y embeddings normales fp16. Permite
-ejecutar el pipeline completo en CPU en menos de un minuto.
+real, artículos en las 4 categorías/segmentos (`company_in`, `company_off`,
+`macro_in`, `macro_off`), pesos de entidad (`entity_weight`), artículos sin
+hora conocida (`time_known = 0`, regla D7), probabilidades Dirichlet y
+embeddings normales fp16. Permite ejecutar el pipeline completo en CPU en
+menos de un minuto.
 """
 from __future__ import annotations
 
@@ -61,27 +63,64 @@ def make_synthetic_bundle(n_bars: int, n_articles: int, start: str, seed: int = 
         raise ValueError("Rango de fechas insuficiente para n_bars")
     ohlcv = make_synthetic_ohlcv(grid, seed=seed)
     t0 = grid["ts_close"].iloc[0].tz_convert("UTC") - pd.Timedelta(days=1)
-    t1 = grid["ts_close"].iloc[-1].tz_convert("UTC")
+    # Dejar margen antes de la última sesión para que los artículos con time_known=0 (D 23:59:59 ET) tengan vela futura
+    last_bar_idx = max(0, len(grid) - 14)
+    t1 = grid["ts_close"].iloc[last_bar_idx].tz_convert("UTC")
+    if t1 <= t0:
+        t1 = grid["ts_close"].iloc[-1].tz_convert("UTC") - pd.Timedelta(hours=1)
     ts = t0 + pd.to_timedelta(rng.uniform(0, (t1 - t0).total_seconds(), n_articles), unit="s")
     ts = pd.Series(ts).dt.floor("s")
     midnight = rng.uniform(size=n_articles) < 0.2
-    ts = ts.where(~midnight, ts.dt.floor("D"))
-    news = pd.DataFrame({"article_id": np.arange(n_articles), "ts_utc": ts, "time_known": (~midnight).astype("int8")})
+    if n_articles >= 4 and not midnight.any():
+        midnight[0] = True
+    # Fijar los artículos sin hora a las 05:00 UTC (medianoche EST) de su fecha ET para cumplir D7
+    ts_et_midnight = ts.dt.tz_convert("America/New_York").dt.floor("D").dt.tz_convert("UTC")
+    ts = ts.where(~midnight, ts_et_midnight)
+
+    categories = np.where(rng.uniform(size=n_articles) < 0.65, "company", "macro")
+    if n_articles >= 4:
+        # Garantizar presencia de ambas categorías en horario y fuera de horario
+        rth_bar_ts = grid["ts_close"].iloc[min(2, len(grid) - 1)].tz_convert("UTC") - pd.Timedelta(minutes=10)
+        off_bar_ts = grid["ts_close"].iloc[0].tz_convert("UTC") - pd.Timedelta(hours=3)
+        ts.iloc[0] = rth_bar_ts
+        ts.iloc[1] = off_bar_ts
+        ts.iloc[2] = rth_bar_ts
+        ts.iloc[3] = off_bar_ts
+        midnight[:3] = False
+        categories[0] = "company"
+        categories[1] = "company"
+        categories[2] = "macro"
+        categories[3] = "macro"
+
+    sources = np.where(categories == "company", "fnspid", "nyt")
+    weights = np.where(
+        categories == "macro",
+        1.0,
+        rng.uniform(0.02, 0.15, size=n_articles),
+    ).astype(np.float32)
+
+    news = pd.DataFrame({
+        "article_id": np.arange(n_articles),
+        "ts_utc": ts,
+        "time_known": (~midnight).astype("int8"),
+        "category": categories,
+        "source": sources,
+        "entity_weight": weights,
+    })
     aligned = align_news(news, grid)
     probs_raw = rng.dirichlet(np.ones(3), size=n_articles).astype(np.float32)
-    probs = pd.DataFrame({"article_id": np.arange(n_articles), "p_pos": probs_raw[:, 0], "p_neg": probs_raw[:, 1], "p_neu": probs_raw[:, 2]})
+    probs = pd.DataFrame({
+        "article_id": np.arange(n_articles),
+        "p_pos": probs_raw[:, 0],
+        "p_neg": probs_raw[:, 1],
+        "p_neu": probs_raw[:, 2],
+    })
     emb = rng.normal(size=(n_articles, d_emb)).astype(np.float16)
     return DataBundle(ohlcv=ohlcv, aligned=aligned, probs=probs, emb=emb, bar_label="synthetic")
 
 
 def resolve_emb_path(emb_cls: Path, local_cache: str | Path | None) -> Path:
-    """Ruta del memmap de embeddings a mapear, copiándolo antes a disco local si procede.
-
-    Cada muestra indexa cientos de filas de 768 fp16 al azar; con `data.root` en Drive el
-    memmap se leería por FUSE en cada acceso, lo que domina el tiempo de una época. Cuando
-    `data.emb_local_cache` está definido, el archivo se copia una vez al disco local de la
-    sesión y se mapea la copia. Una copia previa del mismo tamaño en bytes se reutiliza.
-    """
+    """Ruta del memmap de embeddings a mapear, copiándolo antes a disco local si procede."""
     emb_cls = Path(emb_cls)
     if not local_cache:
         return emb_cls

@@ -1,19 +1,9 @@
-"""Entrypoint de entrenamiento con MLflow (Sección 11 de la spec).
+"""Entrypoint de entrenamiento con MLflow (Sección 11 de la spec / Fase 8, S=4 segmentos).
 
 Uso:
   python -m src.train --config configs/colab.yaml            # datos reales en Drive
   python -m src.train --config configs/smoke.yaml            # sintético, CPU, < 1 minuto
   python -m src.train --config configs/colab.yaml gan.enabled=false   # ablación sin inyección
-
-Flujo: run padre -> bundle -> features -> pliegues purgados -> d de FFD sobre
-el entrenamiento del pliegue 1 -> por pliegue (run anidado): scalers, mRMR,
-GAN + banco de shocks, entrenamiento híbrido, evaluación en test -> agregación,
-backtest y figuras en el run padre.
-
-Reanudación sin fuga: los artefactos cacheados (d de FFD, GAN por pliegue,
-modelo por pliegue, medias [CLS] por vela) solo se reutilizan si su marcador
-`.done` guarda exactamente la huella (`fingerprint`) de los datos y la
-configuración con los que se generaron; en caso contrario se recalculan.
 """
 from __future__ import annotations
 
@@ -38,7 +28,9 @@ from src.config import Config, DataPaths, data_paths, load_config
 from src.data.synthetic import DataBundle, load_real_bundle, make_synthetic_bundle
 from src.evaluation.metrics import metrics_by_horizon
 from src.evaluation.purged_cv import FoldSplit, first_index_at_or_after, purged_walk_forward
-from src.features.dataset import HybridDataset, MixedBatchSampler, SyntheticBank, build_article_index, compute_candle_mean_cls
+from src.features.dataset import (
+    HybridDataset, MixedBatchSampler, SyntheticBank, build_article_index, compute_candle_mean_cls, resolve_k_by_segment,
+)
 from src.features.fracdiff import search_min_d
 from src.features.pipeline import FeatureFrame, FoldData, build_feature_frame, prepare_fold, prepare_test_asset_fold
 from src.models.hybrid import build_model, count_parameters
@@ -65,12 +57,7 @@ def _mlflow_metric(name: str, value: float, step: int) -> None:
 
 
 def fingerprint(meta: dict, *arrays: np.ndarray) -> str:
-    """Huella sha256 de metadatos y arrays, usada para invalidar cachés y reanudaciones.
-
-    Combina `meta` serializado en JSON (claves ordenadas) con, para cada array
-    en orden, su dtype, su forma y sus bytes contiguos. Cualquier cambio en los
-    datos o en la configuración relevante produce una huella distinta.
-    """
+    """Huella sha256 de metadatos y arrays, usada para invalidar cachés y reanudaciones."""
     hasher = hashlib.sha256()
     hasher.update(json.dumps(meta, sort_keys=True, default=str).encode("utf-8"))
     for array in arrays:
@@ -115,14 +102,7 @@ def load_bundle(cfg: Config) -> DataBundle:
 
 
 def resolve_ffd(log_close: np.ndarray, train_end: int, cfg: Config, paths: DataPaths) -> dict:
-    """d de FFD estimado sobre el entrenamiento del pliegue 1 y cacheado en artifacts/ffd.json.
-
-    La caché solo es válida si train_end, los parámetros de búsqueda (d_step,
-    tau, pvalue_threshold) y la huella de los datos de entrenamiento coinciden
-    con los de la llamada actual. Así, con un data_root persistente en Drive,
-    una ejecución posterior con otro cv.test_start (o con otros parámetros de
-    FFD) no reutiliza un d estimado sobre filas que ahora pertenecen al test.
-    """
+    """d de FFD estimado sobre el entrenamiento del pliegue 1 y cacheado en artifacts/ffd.json."""
     current = {
         "train_end": int(train_end),
         "d_step": cfg.features.ffd_d_step,
@@ -159,14 +139,27 @@ def build_synthetic_bank(k: int, fold: FoldSplit, fold_data: FoldData, frame: Fe
     edges = vol_bin_edges(vol_all[anchors], cfg.gan.n_vol_bins)
     bins = vol_bins(vol_all, edges)
     C = build_conditions(mean_cls, anchors, bins, cfg.gan.n_vol_bins)
+    n_segments = int(mean_cls.shape[1])
 
-    # Huella de la reanudación: configuración del GAN, lookback/horizon, semilla y los propios X, C
-    gan_keys = ("d_z", "hidden", "d_noise", "d_cond_proj", "n_vol_bins", "n_critic", "lambda_gp",
-                "eta_supervised", "eta_moment", "epochs_ae", "epochs_sup", "epochs_joint", "batch_size", "lr")
-    fp = fingerprint({"gan": {key: getattr(cfg.gan, key) for key in gan_keys}, "lookback": L, "horizon": H,
-                      "seed": cfg.train.seed + k}, X, C)
+    gan_keys = (
+        "d_z", "hidden", "d_noise", "d_cond_proj", "n_vol_bins", "n_critic", "lambda_gp",
+        "eta_supervised", "eta_moment", "epochs_ae", "epochs_sup", "epochs_joint", "batch_size", "lr",
+    )
+    fp = fingerprint(
+        {"gan": {key: getattr(cfg.gan, key) for key in gan_keys}, "S": n_segments, "lookback": L, "horizon": H, "seed": cfg.train.seed + k},
+        X, C,
+    )
 
-    model = TimeGAN(n_features=X.shape[2], d_emb=cfg.model.d_emb, n_vol_bins=cfg.gan.n_vol_bins, d_cond_proj=cfg.gan.d_cond_proj, d_z=cfg.gan.d_z, hidden=cfg.gan.hidden, d_noise=cfg.gan.d_noise)
+    model = TimeGAN(
+        n_features=X.shape[2],
+        d_emb=cfg.model.d_emb,
+        n_vol_bins=cfg.gan.n_vol_bins,
+        d_cond_proj=cfg.gan.d_cond_proj,
+        d_z=cfg.gan.d_z,
+        hidden=cfg.gan.hidden,
+        d_noise=cfg.gan.d_noise,
+        n_segments=n_segments,
+    )
     ckpt = paths.fold_dir(k) / "timegan.pt"
     if cfg.gan.resume and _resumable(f"Pliegue {k}: GAN", ckpt, fp):
         model.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=True))
@@ -177,7 +170,6 @@ def build_synthetic_bank(k: int, fold: FoldSplit, fold_data: FoldData, frame: Fe
         torch.save(model.state_dict(), ckpt)
         mark_done(ckpt, fp)
 
-    # Filas de X (y de anchors) cuyo anclaje cae en el decil de shock; respaldo: todas
     shock_rows = np.flatnonzero(bins[anchors] == cfg.gan.shock_bin)
     shock_fallback = len(shock_rows) == 0
     if shock_fallback:
@@ -189,9 +181,6 @@ def build_synthetic_bank(k: int, fold: FoldSplit, fold_data: FoldData, frame: Fe
     y_raw = targets_from_sequences(seq, fold_data.ret_col, fold_data.ret_mean, fold_data.ret_std, L, H)
     y_std = fold_data.target_scaler.transform(y_raw).astype(np.float32)
 
-    # El score discriminativo y el PCA deben comparar poblaciones del mismo régimen: las
-    # sintéticas están condicionadas a force_bin = shock_bin, así que las reales se muestrean
-    # al azar entre los anclajes de ese mismo decil (no las 512 cronológicamente más tempranas).
     n_eval = min(len(shock_rows), len(seq), 512)
     eval_rows = np.sort(rng.choice(shock_rows, n_eval, replace=False))
     real_eval, synth_eval = X[eval_rows], seq[:n_eval]
@@ -222,11 +211,12 @@ def run_fold(
     device: str,
     bundle: DataBundle | None = None,
     ffd_d: float | None = None,
+    art_weight: np.ndarray | None = None,
 ) -> dict:
     fold_dir = paths.fold_dir(k)
     fold_dir.mkdir(parents=True, exist_ok=True)
     fold_data = prepare_fold(frame, fold, cfg)
-    if bundle is not None and bundle.test_ohlcv is not None:
+    if cfg.data.get("test_symbol") and bundle is not None and bundle.test_ohlcv is not None:
         x_test_scaled, y_test_std, test_pos = prepare_test_asset_fold(
             frame, bundle.test_ohlcv, bundle, fold, fold_data, cfg, ffd_d=ffd_d
         )
@@ -244,8 +234,6 @@ def run_fold(
         "n_train": len(fold_data.train_pos), "n_val": len(fold_data.val_pos), "n_test": len(test_pos),
         "n_features": len(fold_data.feature_names), "features": ",".join(fold_data.feature_names),
     })
-    # Diagnóstico: test_pos es test_idx ∩ valid, así que una barra interior descartada por un
-    # NaN deja dos barras no adyacentes contiguas en la rotación del backtest. Solo se cuenta.
     dropped_bars = len(fold.test_idx) - len(test_pos)
     if dropped_bars:
         log.warning("Pliegue %d: %d de %d barras de test descartadas por ventana incompleta o target NaN; "
@@ -260,18 +248,18 @@ def run_fold(
 
     bank = build_synthetic_bank(k, fold, fold_data, frame, cfg, paths, mean_cls, device) if cfg.gan.enabled else None
     L, M = cfg.cv.lookback, cfg.news.text_window
+    n_segments = int(art_idx.shape[1])
+    weight_arr = np.ones_like(art_known, dtype=np.float32) if art_weight is None else art_weight
 
     def make_dataset(positions, synthetic=None, x_arr=None, y_arr=None):
         x_use = fold_data.x_scaled if x_arr is None else x_arr
         y_use = fold_data.y_std if y_arr is None else y_arr
-        return HybridDataset(x_use, y_use, positions, art_idx, art_known, emb, L, M, synthetic=synthetic)
+        return HybridDataset(x_use, y_use, positions, art_idx, art_known, emb, L, M, synthetic=synthetic, art_weight=weight_arr)
 
     n_syn = 0 if bank is None else len(bank.y)
     sampler = MixedBatchSampler(len(fold_data.train_pos), n_syn, cfg.train.batch_size, cfg.gan.rho, seed=cfg.train.seed + k)
     workers = int(cfg.train.num_workers)
     pin = device.startswith("cuda")
-    # persistent_workers evita recrear los procesos (y volver a abrir el memmap de
-    # embeddings) en cada época; solo es válido con num_workers > 0
     loader_kwargs = {"num_workers": workers, "pin_memory": pin}
     if workers > 0:
         loader_kwargs["persistent_workers"] = True
@@ -279,22 +267,36 @@ def run_fold(
     val_loader = DataLoader(make_dataset(fold_data.val_pos), batch_size=cfg.train.batch_size * 2, shuffle=False, **loader_kwargs)
     test_loader = DataLoader(make_dataset(test_pos, x_arr=x_test_scaled, y_arr=y_test_std), batch_size=cfg.train.batch_size * 2, shuffle=False, **loader_kwargs)
 
-    # Huella de la reanudación del modelo: config relevante, splits del pliegue,
-    # datos numéricos y de texto hasta el final de validación, y el banco sintético
     last = int(fold_data.val_pos[-1]) + 1
+    k_by_seg = resolve_k_by_segment(cfg.news)
     meta = {
         "model": cfg.model.to_dict(),
         "train": {key: value for key, value in cfg.train.to_dict().items() if key not in ("resume", "num_workers")},
-        "loss": cfg.loss.to_dict(), "text_window": M, "lookback": L, "rho": cfg.gan.rho,
-        "features": fold_data.feature_names, "emb_shape": list(emb.shape),
+        "loss": cfg.loss.to_dict(),
+        "text_window": M,
+        "lookback": L,
+        "rho": cfg.gan.rho,
+        "S": n_segments,
+        "text_mode": cfg.news.get("text_mode", "title"),
+        "switchover_date": cfg.news.get("switchover_date", "2024-01-01"),
+        "news_k": k_by_seg,
+        "features": fold_data.feature_names,
+        "emb_shape": list(emb.shape),
     }
-    arrays = [fold_data.train_pos, fold_data.val_pos, fold_data.x_scaled[:last], fold_data.y_std[:last],
-              art_idx[:last], art_known[:last]]
+    arrays = [
+        fold_data.train_pos,
+        fold_data.val_pos,
+        fold_data.x_scaled[:last],
+        fold_data.y_std[:last],
+        art_idx[:last],
+        art_known[:last],
+        weight_arr[:last],
+    ]
     if bank is not None:
         arrays += [bank.x_num, bank.y, bank.anchor_pos]
     fp = fingerprint(meta, *arrays)
 
-    model = build_model(cfg, n_vars=len(fold_data.feature_names)).to(device)
+    model = build_model(cfg, n_vars=len(fold_data.feature_names), n_segments=n_segments).to(device)
     criterion = UncertaintyWeightedHuber(2, tuple(cfg.loss.base_weights), cfg.loss.delta, cfg.loss.lambda_syn).to(device)
     mlflow.log_param("n_parameters", count_parameters(model))
     ckpt = fold_dir / "model_best.pt"
@@ -314,8 +316,6 @@ def run_fold(
     for name, value in metrics.items():
         if np.isfinite(value):
             mlflow.log_metric(f"test/{name}", float(value))
-    # `gate` es la compuerta de la última posición de consulta (la que predice); la media sobre
-    # todas las posiciones se registra aparte como diagnóstico secundario (spec §9.3 literal)
     mlflow.log_metric("test/text_gate_mean", float(test["gate"].mean()))
     mlflow.log_metric("test/text_gate_mean_all_positions", float(test["gate_all_positions"]))
 
@@ -362,9 +362,6 @@ def main(argv: list[str] | None = None) -> str:
     set_seed(cfg.train.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    # MLflow 3.16 exige esta variable para habilitar el backend de archivos (está en modo
-    # mantenimiento por defecto); Colab instalará esta versión, así que se fija aquí en
-    # lugar de depender de que otro test o el entorno ya la haya definido.
     os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")
     mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
     mlflow.set_experiment(cfg.mlflow.experiment)
@@ -384,13 +381,21 @@ def main(argv: list[str] | None = None) -> str:
         log_figure(plots.plot_ffd_search(pd.DataFrame(ffd["table"]), ffd["d"], cfg.features.ffd_pvalue), "figures/ffd_search.png")
         frame = build_feature_frame(bundle, cfg, ffd_d=ffd["d"])
 
-        art_idx, art_known = build_article_index(bundle.aligned, frame.grid["ts_close"], cfg.news.k_in, cfg.news.k_off)
+        art_idx, art_known, art_weight = build_article_index(bundle.aligned, frame.grid["ts_close"], cfg.news)
         mean_cls_path = paths.features_dir / "candle_mean_cls.npy"
         if cfg.data.synthetic:
-            # Ruta sintética (modo smoke): se calcula en memoria en cada ejecución, sin caché en disco
             mean_cls = compute_candle_mean_cls(art_idx, bundle.emb)
         else:
-            mean_cls_fp = fingerprint({"k_in": cfg.news.k_in, "k_off": cfg.news.k_off, "emb_shape": list(bundle.emb.shape)}, art_idx)
+            mean_cls_fp = fingerprint(
+                {
+                    "news_k": resolve_k_by_segment(cfg.news),
+                    "S": int(art_idx.shape[1]),
+                    "text_mode": cfg.news.get("text_mode", "title"),
+                    "switchover_date": cfg.news.get("switchover_date", "2024-01-01"),
+                    "emb_shape": list(bundle.emb.shape),
+                },
+                art_idx,
+            )
             if _resumable("candle_mean_cls", mean_cls_path, mean_cls_fp):
                 mean_cls = np.load(mean_cls_path)
             else:
@@ -406,6 +411,7 @@ def main(argv: list[str] | None = None) -> str:
                     run_fold(
                         fold.fold, fold, frame, cfg, paths, art_idx, art_known,
                         bundle.emb, mean_cls, device, bundle=bundle, ffd_d=ffd["d"],
+                        art_weight=art_weight,
                     )
                 )
 

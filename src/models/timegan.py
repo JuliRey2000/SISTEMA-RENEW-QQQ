@@ -1,24 +1,12 @@
-"""TimeGAN condicional con crítico Wasserstein y penalización de gradiente (Sección 10 de la spec).
+"""TimeGAN condicional con crítico Wasserstein y penalización de gradiente (Sección 10 / Fase 8, S=4 segmentos).
 
 Componentes GRU sobre secuencias X de longitud L + H (Yoon et al., 2019):
   embedder e: X -> Z,  recovery r: Z -> X  (autoencoder al espacio latente)
   supervisor s: Z_{1..t} -> Z_{t+1}        (dinámica temporal en el latente)
   generator g: (ruido, c) -> Z,  critic D: (Z, c) -> R  (sin sigmoide)
 
-Condición c = [media [CLS] in, media [CLS] off, one-hot decil de volatilidad],
-proyectada por capas propias del generador y del crítico (no compartidas,
-para que el juego adversario no mezcle gradientes).
-
-Fases: (1) reconstrucción min ||X - r(e(X))||²; (2) supervisada
-min ||e(X)_{t+1} - s(e(X)_{1..t})||²; (3) conjunta con WGAN-GP:
-  crítico:   E[D(g)] - E[D(e(X))] + λ_GP E[(||∇ D(ẑ)|| - 1)²],  ẑ = ε z + (1-ε) g
-  generador: -E[D(g)] + η_s L_sup + η_m (|μ_real - μ_syn| + |σ_real - σ_syn|)
-La penalización de gradiente impone la condición 1-Lipschitz del crítico sin
-recorte de pesos (Gulrajani et al., 2017).
-
-Nota: la penalización requiere doble backward a través de la GRU del
-crítico; cuDNN no lo soporta, por eso ese forward se ejecuta con cuDNN
-desactivado.
+Condición c = [medias [CLS] de los S segmentos, one-hot decil de volatilidad],
+proyectada por capas propias del generador y del crítico (una proyección por segmento).
 """
 from __future__ import annotations
 
@@ -43,24 +31,38 @@ class GRUBlock(nn.Module):
 
 
 class CondProjector(nn.Module):
-    def __init__(self, d_emb: int, n_vol_bins: int, d_cond_proj: int):
+    def __init__(self, d_emb: int, n_vol_bins: int, d_cond_proj: int, n_segments: int = 4):
         super().__init__()
         self.d_emb = d_emb
-        self.proj_in = nn.Linear(d_emb, d_cond_proj)
-        self.proj_off = nn.Linear(d_emb, d_cond_proj)
-        self.d_out = 2 * d_cond_proj + n_vol_bins
+        self.n_segments = n_segments
+        self.projs = nn.ModuleList([nn.Linear(d_emb, d_cond_proj) for _ in range(n_segments)])
+        self.d_out = n_segments * d_cond_proj + n_vol_bins
 
     def forward(self, c_raw: torch.Tensor) -> torch.Tensor:
-        e_in, e_off, vol = c_raw[:, : self.d_emb], c_raw[:, self.d_emb : 2 * self.d_emb], c_raw[:, 2 * self.d_emb :]
-        return torch.cat([self.proj_in(e_in), self.proj_off(e_off), vol], dim=-1)
+        parts = [
+            proj(c_raw[:, s * self.d_emb : (s + 1) * self.d_emb])
+            for s, proj in enumerate(self.projs)
+        ]
+        vol = c_raw[:, self.n_segments * self.d_emb :]
+        return torch.cat([*parts, vol], dim=-1)
 
 
 class TimeGAN(nn.Module):
-    def __init__(self, n_features: int, d_emb: int = 768, n_vol_bins: int = 10, d_cond_proj: int = 64, d_z: int = 32, hidden: int = 32, d_noise: int = 32):
+    def __init__(
+        self,
+        n_features: int,
+        d_emb: int = 768,
+        n_vol_bins: int = 10,
+        d_cond_proj: int = 64,
+        d_z: int = 32,
+        hidden: int = 32,
+        d_noise: int = 32,
+        n_segments: int = 4,
+    ):
         super().__init__()
-        self.n_features, self.d_z, self.d_noise = n_features, d_z, d_noise
-        self.cond_g = CondProjector(d_emb, n_vol_bins, d_cond_proj)
-        self.cond_d = CondProjector(d_emb, n_vol_bins, d_cond_proj)
+        self.n_features, self.d_z, self.d_noise, self.n_segments = n_features, d_z, d_noise, n_segments
+        self.cond_g = CondProjector(d_emb, n_vol_bins, d_cond_proj, n_segments=n_segments)
+        self.cond_d = CondProjector(d_emb, n_vol_bins, d_cond_proj, n_segments=n_segments)
         d_cond = self.cond_g.d_out
         self.embedder = GRUBlock(n_features, hidden, d_z)
         self.recovery = GRUBlock(d_z, hidden, n_features)
@@ -109,9 +111,15 @@ class GanConfig:
     @classmethod
     def from_config(cls, cfg_gan) -> "GanConfig":
         return cls(
-            n_critic=cfg_gan.n_critic, lambda_gp=cfg_gan.lambda_gp, eta_supervised=cfg_gan.eta_supervised,
-            eta_moment=cfg_gan.eta_moment, epochs_ae=cfg_gan.epochs_ae, epochs_sup=cfg_gan.epochs_sup,
-            epochs_joint=cfg_gan.epochs_joint, batch_size=cfg_gan.batch_size, lr=cfg_gan.lr,
+            n_critic=cfg_gan.n_critic,
+            lambda_gp=cfg_gan.lambda_gp,
+            eta_supervised=cfg_gan.eta_supervised,
+            eta_moment=cfg_gan.eta_moment,
+            epochs_ae=cfg_gan.epochs_ae,
+            epochs_sup=cfg_gan.epochs_sup,
+            epochs_joint=cfg_gan.epochs_joint,
+            batch_size=cfg_gan.batch_size,
+            lr=cfg_gan.lr,
         )
 
 
@@ -159,7 +167,7 @@ def train_timegan(model: TimeGAN, X: np.ndarray, C: np.ndarray, cfg: GanConfig, 
         if log_fn is not None:
             log_fn(name, value, step)
 
-    for epoch in range(cfg.epochs_ae):  # fase 1: reconstrucción
+    for epoch in range(cfg.epochs_ae):
         total = 0.0
         for x, _ in batches():
             model.zero_grad(set_to_none=True)
@@ -170,7 +178,7 @@ def train_timegan(model: TimeGAN, X: np.ndarray, C: np.ndarray, cfg: GanConfig, 
         history["recon"].append(total / n_batches)
         log("gan/recon", history["recon"][-1], epoch)
 
-    for epoch in range(cfg.epochs_sup):  # fase 2: supervisada
+    for epoch in range(cfg.epochs_sup):
         total = 0.0
         for x, _ in batches():
             model.zero_grad(set_to_none=True)
@@ -181,12 +189,10 @@ def train_timegan(model: TimeGAN, X: np.ndarray, C: np.ndarray, cfg: GanConfig, 
         history["sup"].append(total / n_batches)
         log("gan/sup", history["sup"][-1], epoch)
 
-    for epoch in range(cfg.epochs_joint):  # fase 3: conjunta con WGAN-GP
+    for epoch in range(cfg.epochs_joint):
         total_d, total_g = 0.0, 0.0
         for x, c in batches():
             seq_len = x.size(1)
-            # El embedder no cambia durante el bucle del crítico (opt_d solo actualiza los
-            # parámetros del crítico), así que z_real se calcula una vez por lote.
             with torch.no_grad():
                 z_real = model.embedder(x)
             for _ in range(cfg.n_critic):
@@ -240,10 +246,10 @@ def vol_bins(vol: np.ndarray, edges: np.ndarray) -> np.ndarray:
 
 def build_conditions(mean_cls: np.ndarray, positions: np.ndarray, bins: np.ndarray, n_bins: int, force_bin: int | None = None) -> np.ndarray:
     positions = np.asarray(positions, dtype=np.int64)
-    e_in, e_off = mean_cls[positions, 0], mean_cls[positions, 1]
+    cls_flat = mean_cls[positions].reshape(len(positions), -1)
     b = np.full(len(positions), force_bin, dtype=np.int64) if force_bin is not None else bins[positions]
     onehot = np.eye(n_bins, dtype=np.float32)[np.clip(b, 0, n_bins - 1)]
-    return np.concatenate([e_in, e_off, onehot], axis=1).astype(np.float32)
+    return np.concatenate([cls_flat, onehot], axis=1).astype(np.float32)
 
 
 def build_gan_sequences(x_scaled: np.ndarray, positions: np.ndarray, lookback: int, horizon: int) -> np.ndarray:

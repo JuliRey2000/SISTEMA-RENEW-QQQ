@@ -23,7 +23,7 @@ from src.features.targets import TargetScaler
 log = logging.getLogger(__name__)
 
 LogFn = Callable[[str, float, int], None]
-INPUT_KEYS = ("x_num", "text_emb", "text_mask", "text_known")
+INPUT_KEYS = ("x_num", "text_emb", "text_mask", "text_known", "text_weight")
 
 
 def _device_type(device: str) -> str:
@@ -81,7 +81,6 @@ def predict(model: nn.Module, loader: DataLoader, device: str, use_amp: bool = F
             out = model(*(batch[k] for k in INPUT_KEYS))
         preds.append(out["pred"].float().cpu().numpy())
         ys.append(batch["y"].float().cpu().numpy())
-        # `gate_sample` es la compuerta de la última posición de consulta, la que predice
         gates.append(out["gate_sample"].float().cpu().numpy())
         n_batch = len(batch["y"])
         gate_all_sum += float(out["gate_mean_all_positions"].item()) * n_batch
@@ -89,9 +88,10 @@ def predict(model: nn.Module, loader: DataLoader, device: str, use_amp: bool = F
         vsn_sum = batch_vsn if vsn_sum is None else vsn_sum + batch_vsn
         n_total += n_batch
     return {
-        "pred": np.concatenate(preds), "y": np.concatenate(ys), "gate": np.concatenate(gates),
+        "pred": np.concatenate(preds),
+        "y": np.concatenate(ys),
+        "gate": np.concatenate(gates),
         "vsn": vsn_sum / max(n_total, 1),
-        # Diagnóstico secundario: media sobre todas las posiciones de consulta (spec §9.3 literal)
         "gate_all_positions": gate_all_sum / max(n_total, 1),
     }
 
@@ -139,14 +139,15 @@ def train_one_fold(model, criterion, train_loader, val_loader, sampler, cfg_trai
         record = {
             "epoch": epoch,
             **{f"train/{k}": v for k, v in train_stats.items()},
-            "val/huber_h1": float(val_huber[0]), "val/huber_h65": float(val_huber[1]),
+            "val/huber_h1": float(val_huber[0]),
+            "val/huber_h65": float(val_huber[1]),
             **{f"val/{k}": v for k, v in val_metrics.items()},
             "val/score": score,
             "text_gate_mean": train_stats["gate_mean"],
-            "uw_s_h1": float(criterion.log_vars[0].item()), "uw_s_h65": float(criterion.log_vars[1].item()),
+            "uw_s_h1": float(criterion.log_vars[0].item()),
+            "uw_s_h65": float(criterion.log_vars[1].item()),
             "lr": float(optimizer.param_groups[0]["lr"]),
         }
-        # Registrar métricas finitas y advertir sobre métricas no finitas
         non_finite_names = []
         for name, value in record.items():
             if name != "epoch":
