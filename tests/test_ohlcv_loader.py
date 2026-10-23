@@ -1,9 +1,10 @@
 """Tests de normalización OHLCV: etiqueta de vela, imputación y descarte fuera de rejilla."""
+import json
 import numpy as np
 import pandas as pd
 import pytest
 
-from src.data.ohlcv_loader import detect_bar_label, normalize_ohlcv
+from src.data.ohlcv_loader import build_processed, detect_bar_label, main as ohlcv_main, normalize_ohlcv
 
 
 def make_raw(grid: pd.DataFrame, label: str) -> pd.DataFrame:
@@ -23,6 +24,8 @@ def test_detect_bar_label():
     grid = pd.DataFrame({"ts_close": pd.date_range("2021-01-04 10:00", periods=13, freq="30min")})
     assert detect_bar_label(make_raw(grid, "end")["timestamp"]) == "end"
     assert detect_bar_label(make_raw(grid, "start")["timestamp"]) == "start"
+    ts_1m_end = pd.Series(pd.date_range("2021-01-04 09:31", periods=10, freq="1min"))
+    assert detect_bar_label(ts_1m_end) == "end"
 
 
 def test_start_labeled_input_is_shifted_to_close(grid_2021q1):
@@ -67,3 +70,22 @@ def test_bar_label_invalido_lanza_error(grid_2021q1):
         normalize_ohlcv(raw, grid, bar_label="close")
     for valido in ("auto", "start", "end"):
         normalize_ohlcv(raw, grid, bar_label=valido)
+
+
+def test_ohlcv_loader_av_1m_source_writes_meta(tmp_path, grid_2021q1):
+    raw_av_30m_from_1m = tmp_path / "raw" / "av" / "qqq_30min_from_1m"
+    raw_av_30m_from_1m.mkdir(parents=True)
+    grid = grid_2021q1.head(26)
+    make_raw(grid, "end").to_parquet(raw_av_30m_from_1m / "2021-01.parquet", index=False)
+
+    df = ohlcv_main([
+        "--config", "configs/default.yaml",
+        "--source", "av_1m",
+        f"data.root={tmp_path.as_posix()}",
+        "data.start=2021-01-04",
+        "data.end=2021-01-05",
+    ])
+    assert len(df) == 26
+    meta_path = tmp_path / "processed" / "qqq_30min.meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta == {"bar_label": "end", "provider": "alphavantage", "source": "av_1m"}

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -33,13 +34,13 @@ def load_monthly_cache(raw_dir: Path) -> pd.DataFrame:
 
 
 def detect_bar_label(timestamps: pd.Series) -> str:
-    """'start' si la primera vela típica de la sesión es 09:30; 'end' si es 10:00."""
+    """'start' si la primera vela típica de la sesión es 09:30; 'end' si es 10:00 (30m) o 09:31 (1m)."""
     ts = pd.to_datetime(timestamps)
     first_per_day = ts.groupby(ts.dt.date).min().dt.strftime("%H:%M")
     mode = first_per_day.mode().iloc[0]
     if mode == "09:30":
         return "start"
-    if mode == "10:00":
+    if mode in ("10:00", "09:31"):
         return "end"
     raise ValueError(f"No se pudo detectar la etiqueta de vela: primera vela típica a las {mode}")
 
@@ -80,14 +81,26 @@ def normalize_ohlcv(
     return merged, label
 
 
-def build_processed(raw_dir: Path, out_path: Path, start: str, end: str, bar_label: str = "auto", bar_minutes: int = 30) -> pd.DataFrame:
+def build_processed(
+    raw_dir: Path,
+    out_path: Path,
+    start: str,
+    end: str,
+    bar_label: str = "auto",
+    bar_minutes: int = 30,
+    provider: str = "alphavantage",
+    source: str = "av_1m",
+) -> pd.DataFrame:
     grid = build_rth_grid(start, end, bar_minutes)
     processed, label = normalize_ohlcv(load_monthly_cache(raw_dir), grid, bar_label, bar_minutes)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    processed.to_parquet(out_path, index=False)
-    out_path.with_suffix(".meta.json").write_text(json.dumps({"bar_label": label}), encoding="utf-8")
-    log.info("Escrito %s con %d velas (etiqueta de vela: %s)", out_path, len(processed), label)
+    tmp_path = out_path.with_name(out_path.name + ".tmp")
+    processed.to_parquet(tmp_path, index=False)
+    os.replace(tmp_path, out_path)
+    meta_payload = {"bar_label": label, "provider": provider, "source": source}
+    out_path.with_suffix(".meta.json").write_text(json.dumps(meta_payload), encoding="utf-8")
+    log.info("Escrito %s con %d velas (etiqueta de vela: %s, fuente: %s)", out_path, len(processed), label, source)
     return processed
 
 
@@ -95,6 +108,7 @@ def main(argv: list[str] | None = None) -> pd.DataFrame:
     parser = argparse.ArgumentParser(description="Normaliza la caché mensual a la rejilla RTH")
     parser.add_argument("--config", default="configs/default.yaml")
     parser.add_argument("--asset", default=None, help="Activo específico (nq, qqq) o por defecto symbol + test_symbol")
+    parser.add_argument("--source", default=None, choices=["av_1m", "av_30m", "databento"], help="Fuente cruda de 30m")
     parser.add_argument("overrides", nargs="*")
     args = parser.parse_args(argv)
     cfg = load_config(args.config, args.overrides)
@@ -109,14 +123,48 @@ def main(argv: list[str] | None = None) -> pd.DataFrame:
         if test_sym and str(test_sym).lower() not in assets:
             assets.append(str(test_sym).lower())
 
+    provider = str(cfg.data.get("provider", "alphavantage")).lower()
+    source = args.source or ("av_1m" if provider == "alphavantage" else "databento")
+
     last_df = pd.DataFrame()
     for asset in assets:
-        raw_dir = paths.raw_30m_dir(asset)
+        if source == "av_1m":
+            raw_1m_dir = paths.raw_av_dir(asset, "1min")
+            raw_dir = paths.raw_av_dir(asset, "30min_from_1m")
+            if raw_1m_dir.exists() and list(raw_1m_dir.glob("*.parquet")):
+                from src.data.alphavantage import resample_av_1m_dir_to_30m
+
+                resample_av_1m_dir_to_30m(raw_1m_dir, raw_dir, symbol=asset.upper(), bar_minutes=int(cfg.data.bar_minutes))
+            eff_provider = "alphavantage"
+        elif source == "av_30m":
+            raw_dir = paths.raw_av_dir(asset, "30min")
+            eff_provider = "alphavantage"
+        else:
+            raw_dir = paths.raw_30m_dir(asset)
+            eff_provider = "databento"
+
         out_path = paths.processed_ohlcv_for(asset)
         if not raw_dir.exists() and asset != str(cfg.data.symbol).lower():
             log.warning("Directorio %s no encontrado para el activo secundario %s; se omite", raw_dir, asset)
             continue
-        last_df = build_processed(raw_dir, out_path, cfg.data.start, cfg.data.end, cfg.data.bar_label, cfg.data.bar_minutes)
+
+        # Respaldo de referencia de Databento antes de regenerar qqq_30min.parquet desde Alpha Vantage
+        if asset == "qqq" and eff_provider == "alphavantage" and out_path.exists() and not paths.processed_ohlcv_databento.exists():
+            os.replace(out_path, paths.processed_ohlcv_databento)
+            meta_old = out_path.with_suffix(".meta.json")
+            if meta_old.exists():
+                os.replace(meta_old, paths.processed_ohlcv_databento.with_suffix(".meta.json"))
+
+        last_df = build_processed(
+            raw_dir,
+            out_path,
+            cfg.data.start,
+            cfg.data.end,
+            cfg.data.bar_label,
+            int(cfg.data.bar_minutes),
+            provider=eff_provider,
+            source=source,
+        )
     return last_df
 
 
