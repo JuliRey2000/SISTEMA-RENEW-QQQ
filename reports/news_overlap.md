@@ -1,5 +1,19 @@
 # Informe de Fase 7: Corpus Unificado, Alineación Causal (D7) y Calibración del Empalme (`reports/news_overlap.md`)
 
+## Origen de las cifras (Reales vs Fixtures / Pendientes de Alpha Vantage)
+
+- **Fuentes REALES ya disponibles en disco**:
+  - `company` (`2014-12` a `2023-12`): **168.449 artículos únicos reales** de **FNSPID** en `data/processed/news_ndx.parquet` y `data/processed/news_company.parquet` (sobre los 40 candidatos).
+  - `macro` (`2014-12` a `2025-12`): **63.669 artículos reales** en `data/processed/news_macro.parquet` (**63.488 artículos reales filtrados de NYT Archive API** en `data/raw/nyt/` + **181 documentos reales del FOMC** en `data/raw/fomc/`).
+  - `news_all.parquet` parcial (solo fuentes gratuitas): **232.118 registros reales** (`168.449` FNSPID + `63.669` macro).
+- **PENDIENTE — Empalme con Alpha Vantage (`2022-03` a `2025-12`) y Embeddings FinBERT en Colab**:
+  - `data/processed/news_av.parquet` requiere descargar `NEWS_SENTIMENT` con `ALPHAVANTAGE_API_KEY`.
+  - Los embeddings de FinBERT (`cls.npy`, `probs.parquet` y `embeddings_overlap/probs.parquet`) se calcularán en Google Colab con GPU una vez completado el corpus.
+  - **No se afirma ninguna correlación real ni cuantil real entre FNSPID y Alpha Vantage hasta descargar `NEWS_SENTIMENT` y ejecutar FinBERT sobre el solape real `2022-03..2023-12`.**
+- **Cifras de FIXTURES sin red (Sección 2 abajo)**: todas las cifras numéricas de la Sección 2 (`3 artículos por fuente`, `correlación = 0,9963`, cuantiles `q05..q95`) provienen **exclusivamente del fixture sintético de 3 días (`2022-03-10..2022-03-12`)** del test unitario `tests/test_corpus.py::test_evaluate_overlap_calibration_and_report`.
+
+---
+
 ## 1. Resumen de Implementación
 
 - **Corpus unificado (`src/data/corpus.py`)**:
@@ -19,19 +33,19 @@
 
 ## 2. Calibración del Empalme FNSPID vs Alpha Vantage (`2022-03` a `2023-12`)
 
-> **Estado de ejecución**: `evaluate_overlap_calibration` y `format_overlap_report` están implementados y verificados con tests unitarios (`tests/test_corpus.py::test_evaluate_overlap_calibration_and_report`). Las cifras sobre el corpus completo se regenerarán automáticamente al ejecutar `python -m src.data.corpus` tras poblar `news_av.parquet` y `embeddings_overlap/probs.parquet` en el Día 1 de la suscripción.
+- **Estado sobre datos reales**: **PENDIENTE de descarga de Alpha Vantage `NEWS_SENTIMENT` y ejecución de FinBERT en Colab.**
 
-### Verificación sobre Fixture de Calibración (`2022-03-10..2022-03-12`)
+### Verificación funcional sobre FIXTURE sintético (`tests/test_corpus.py`, `2022-03-10..2022-03-12` — NO son datos reales)
 
-| Fuente | Artículos en solape | Media diaria | Mediana diaria | p90 diario |
+| Fuente (FIXTURE) | Artículos en fixture | Media diaria (fixture) | Mediana diaria (fixture) | p90 diario (fixture) |
 |---|---:|---:|---:|---:|
-| `fnspid` | 3 | 1.0 | 1.0 | 1.0 |
-| `av` | 3 | 1.0 | 1.0 | 1.0 |
+| `fnspid` *(fixture)* | 3 | 1.0 | 1.0 | 1.0 |
+| `av` *(fixture)* | 3 | 1.0 | 1.0 | 1.0 |
 
-- **Correlación diaria global FinBERT (`p_pos - p_neg`) en fixture**: **0.9963**
-- **Correlación diaria por ticker (`AAPL`) en fixture**: **0.9963**
+- **Correlación diaria global FinBERT (`p_pos - p_neg`) en FIXTURE**: **0.9963** *(cifra de fixture sintético)*
+- **Correlación diaria por ticker (`AAPL`) en FIXTURE**: **0.9963** *(cifra de fixture sintético)*
 
-| Cuantil | `fnspid` (`p_pos - p_neg`) | `av` (`p_pos - p_neg`) |
+| Cuantil | `fnspid` (`p_pos - p_neg`, FIXTURE) | `av` (`p_pos - p_neg`, FIXTURE) |
 |---|---:|---:|
 | `q05` | -0.5300 | -0.4850 |
 | `q10` | -0.4600 | -0.4200 |
@@ -46,8 +60,7 @@
 ## 3. Propuesta de Normalización entre Fuentes
 
 1. **Conteos por segmento (`n_company_in`, `n_company_off`, `n_macro_in`, `n_macro_off`)**:
-   - En `src/features/news_features.py`, además del conteo bruto ponderado/log1p, los conteos se estandarizan mediante el `RollingZScoreScaler` causal del pipeline (`window = 1300` velas $\approx 100$ sesiones) y admiten normalización causal por fuente (`normalize_counts_by_source`) usando media y desviación rodante dentro de cada régimen de fuente (`ts < 2024-01-01` vs `ts >= 2024-01-01`) para evitar saltos de escala en `switchover_date = 2024-01-01`.
+   - En `src/features/news_features.py`, además del conteo bruto ponderado/log1p, los conteos se estandarizan mediante el `RollingZScoreScaler` causal del pipeline (`window = 1300` velas $\approx 100$ sesiones) y admiten normalización causal por fuente (`normalize_counts_by_regime`) usando media y desviación rodante dentro de cada régimen de fuente (`ts < 2024-01-01` vs `ts >= 2024-01-01`) para evitar saltos de escala en `switchover_date = 2024-01-01`.
 2. **Scores de sentimiento (`p_pos - p_neg`)**:
    - Tanto FNSPID como Alpha Vantage se codifican con el **mismo** modelo congelado (`ProsusAI/finbert`) usando exclusivamente el titular (`text_mode = title`), sin usar `overall_sentiment_score` de Alpha Vantage.
-   - Conforme a la Sección 9 de la especificación (**"No la apliques sin dejar las cifras en el informe"**), **no se aplica remapeo por cuantiles a ciegas** antes de disponer de las cifras reales del solape 2022–2023. Si tras ejecutar la descarga real la diferencia de cuantiles $|q_{50}(\text{AV}) - q_{50}(\text{FNSPID})| > 0.05$, se activará el mapeo monótono por cuantiles estimado exclusivamente en `[2022-03-01, 2024-01-01)`.
-
+   - Conforme a la Sección 9 de la especificación (**"No la apliques sin dejar las cifras en el informe"**), **no se aplica remapeo por cuantiles a ciegas** antes de disponer de las cifras reales del solape 2022–2023.

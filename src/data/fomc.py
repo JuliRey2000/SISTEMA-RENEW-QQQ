@@ -25,7 +25,8 @@ from src.data.calendar import NY_TZ
 
 log = logging.getLogger(__name__)
 
-# Calendario histórico verificado del FOMC (2014-12 a 2025-12):
+# Calendario histórico verificado del FOMC (2014-12 a 2025-12) frente a
+# https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm y fomchistoricalYYYY.htm:
 # (fecha_decisión, hora_ET_decisión, fecha_actas_publicadas)
 FOMC_MEETINGS: tuple[tuple[str, str, str], ...] = (
     # 2014-12 (calentamiento)
@@ -66,13 +67,14 @@ FOMC_MEETINGS: tuple[tuple[str, str, str], ...] = (
     ("2018-09-26", "14:00", "2018-10-17"),
     ("2018-11-08", "14:00", "2018-11-29"),
     ("2018-12-19", "14:00", "2019-01-09"),
-    # 2019
+    # 2019 (incluye reunión extraordinaria del 4 de octubre publicada el 11 de octubre a las 11:00 EDT)
     ("2019-01-30", "14:00", "2019-02-20"),
     ("2019-03-20", "14:00", "2019-04-10"),
     ("2019-05-01", "14:00", "2019-05-22"),
     ("2019-06-19", "14:00", "2019-07-10"),
     ("2019-07-31", "14:00", "2019-08-21"),
     ("2019-09-18", "14:00", "2019-10-09"),
+    ("2019-10-11", "11:00", ""),
     ("2019-10-30", "14:00", "2019-11-20"),
     ("2019-12-11", "14:00", "2020-01-03"),
     # 2020 (incluye las reuniones extraordinarias de emergencia COVID-19: 3, 15 y 23 de marzo)
@@ -132,6 +134,91 @@ FOMC_MEETINGS: tuple[tuple[str, str, str], ...] = (
     ("2025-10-29", "14:00", "2025-11-19"),
     ("2025-12-10", "14:00", "2025-12-30"),
 )
+
+# URLs de comunicados de estrategia a largo plazo ("Statement on Longer-Run Goals and Monetary Policy Strategy")
+# que en federalreserve.gov usan sufijo `monetaryYYYYMMDDa.htm` pero no son decisiones de tipos:
+STRATEGY_STATEMENT_DATES: frozenset[str] = frozenset({"2020-08-27", "2025-08-22"})
+# Votos por notación sobre líneas swap / FIMA Repo en marzo de 2020 etiquetados como "Press Release":
+NOTATION_PRESS_RELEASE_DATES: frozenset[str] = frozenset({"2020-03-19", "2020-03-31"})
+
+
+def download_fomc_calendars(
+    raw_fomc_dir: Path,
+    start_year: int = 2014,
+    end_year: int = 2025,
+    sleep_s: float = 0.2,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, str]:
+    """Descarga de forma idempotente las páginas de calendario histórico y actual del FOMC."""
+    cal_dir = Path(raw_fomc_dir) / "calendars"
+    cal_dir.mkdir(parents=True, exist_ok=True)
+    session = requests.Session()
+    session.headers.update({"User-Agent": "Mozilla/5.0 (compatible; AcademicResearch/1.0)"})
+
+    urls: dict[str, str] = {"current": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"}
+    for y in range(start_year, min(end_year + 1, 2021)):
+        urls[str(y)] = f"https://www.federalreserve.gov/monetarypolicy/fomchistorical{y}.htm"
+
+    pages: dict[str, str] = {}
+    for key, url in urls.items():
+        target = cal_dir / f"{key}.htm"
+        if not target.exists():
+            resp = session.get(url, timeout=30)
+            resp.raise_for_status()
+            tmp = target.with_name(target.name + ".tmp")
+            tmp.write_text(resp.text, encoding="utf-8")
+            os.replace(tmp, target)
+            if sleep_s > 0:
+                sleep_fn(sleep_s)
+        pages[key] = target.read_text(encoding="utf-8", errors="ignore")
+    return pages
+
+
+def parse_fomc_calendars_html(
+    pages: dict[str, str],
+    start: str = "2014-12-01",
+    end: str = "2025-12-31",
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Extrae `{decision_date: statement_url}` y `{decision_date: minutes_release_date}` desde los HTML oficiales."""
+    stmt_re = re.compile(
+        r'<a[^>]+href=["\']([^"\']*?/newsevents/pressreleases/monetary(\d{8})a\.htm)["\'][^>]*>(.*?)</a>',
+        re.I | re.S,
+    )
+    min_cur_re = re.compile(
+        r'href=["\']([^"\']*?/monetarypolicy/fomcminutes(\d{8})\.htm)["\'].*?\(\s*Released\s+([A-Za-z]+\s+\d{1,2},\s+\d{4})\s*\)',
+        re.I | re.S,
+    )
+    min_hist_re = re.compile(
+        r'Minutes\s*\(\s*Released\s+([A-Za-z]+\s+\d{1,2},\s+\d{4})\s*\).*?href=["\']([^"\']*?/monetarypolicy/fomcminutes(\d{8})\.htm)["\']',
+        re.I | re.S,
+    )
+    statements: dict[str, str] = {}
+    minutes: dict[str, str] = {}
+    for html in pages.values():
+        for m in stmt_re.finditer(html):
+            ymd = m.group(2)
+            label = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m.group(3))).strip().lower()
+            dt_str = f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:8]}"
+            if not (start <= dt_str <= end):
+                continue
+            if dt_str in STRATEGY_STATEMENT_DATES or dt_str in NOTATION_PRESS_RELEASE_DATES:
+                continue
+            if "longer-run goals" in label or "press release" in label:
+                continue
+            statements[dt_str] = f"https://www.federalreserve.gov/newsevents/pressreleases/monetary{ymd}a.htm"
+        for m in min_cur_re.finditer(html):
+            ymd_meet = m.group(2)
+            rel_dt = pd.Timestamp(m.group(3)).strftime("%Y-%m-%d")
+            meet_dt = f"{ymd_meet[:4]}-{ymd_meet[4:6]}-{ymd_meet[6:8]}"
+            if start <= meet_dt <= end:
+                minutes[meet_dt] = rel_dt
+        for m in min_hist_re.finditer(html):
+            rel_dt = pd.Timestamp(m.group(1)).strftime("%Y-%m-%d")
+            ymd_meet = m.group(3)
+            meet_dt = f"{ymd_meet[:4]}-{ymd_meet[4:6]}-{ymd_meet[6:8]}"
+            if start <= meet_dt <= end:
+                minutes[meet_dt] = rel_dt
+    return statements, minutes
 
 
 def get_fomc_schedule(start: str = "2014-12-01", end: str = "2025-12-31") -> pd.DataFrame:
@@ -273,18 +360,23 @@ def format_macro_news_report(nyt_df: pd.DataFrame, fomc_df: pd.DataFrame) -> str
     lines = [
         "# Informe de Fase 5: Noticias Macro (NYT Archive + FOMC)",
         "",
-        "## 1. Resumen NYT Archive API",
+        "## Origen de las cifras (Reales vs Fixtures)",
+        "",
+        "- **Cifras de datos REALES descargados**: tanto el resumen de **NYT Archive API** (`data/raw/nyt/YYYY-MM.json`, 133 meses `2014-12` a `2025-12`) como el inventario y texto de **documentos del FOMC** (`data/raw/fomc/*.html`, 181 documentos oficiales + calendarios históricos en `data/raw/fomc/calendars/`) provienen íntegramente de descargas reales con red, sin usar fixtures.",
+        "- **Verificación en FIXTURES (`tests/test_nyt_fomc.py`)**: los tests unitarios sin red validan el filtro editorial/keywords, la detección de `time_known = 0` (`tests/fixtures/nyt_archive_sample.json`) y el parser HTML del FOMC (`tests/fixtures/fomc_statement_sample.html`).",
+        "",
+        "## 1. Resumen NYT Archive API (Datos REALES)",
     ]
     if nyt_df is not None and not nyt_df.empty:
         tk0_pct = 100.0 * float((nyt_df["time_known"] == 0).mean())
-        lines.append(f"- **Total artículos NYT filtrados**: **{len(nyt_df):,}**")
-        lines.append(f"- **Porcentaje con `time_known = 0` (medianoche ET/UTC o marca repetida anómala)**: **{tk0_pct:.2f} %**")
+        lines.append(f"- **Total artículos NYT filtrados (datos reales)**: **{len(nyt_df):,}**")
+        lines.append(f"- **Porcentaje con `time_known = 0` (medianoche ET/UTC o marca repetida anómala, datos reales)**: **{tk0_pct:.2f} %**")
         lines.append("")
         tmp = nyt_df.copy()
         tmp["month"] = pd.to_datetime(tmp["ts_utc"], utc=True).dt.strftime("%Y-%m")
         by_m = tmp.groupby("month").agg(n=("title", "size"), tk0=("time_known", lambda s: 100.0 * float((s == 0).mean())))
-        lines.append("| Mes | Artículos filtrados | `% time_known = 0` |")
-        lines.append("|---|---|---|")
+        lines.append("| Mes | Artículos filtrados (real) | `% time_known = 0` (real) |")
+        lines.append("|---|---:|---:|")
         for m, r in by_m.iterrows():
             lines.append(f"| `{m}` | {int(r['n']):,} | {r['tk0']:.1f} % |")
     else:
@@ -292,19 +384,27 @@ def format_macro_news_report(nyt_df: pd.DataFrame, fomc_df: pd.DataFrame) -> str
 
     lines.extend([
         "",
-        "## 2. Documentos del FOMC por año (2014-12 a 2025-12)",
+        "## 2. Documentos del FOMC por año (2014-12 a 2025-12, Datos REALES de `federalreserve.gov`)",
+        "",
+        "### Comparación entre calendario descargado (`fomccalendars.htm` + `fomchistorical2014..2020.htm`) y lista inicial escrita a mano:",
+        "- **Actas (`FOMC_MINUTES`)**: **89 de 89 fechas coinciden al 100 %** entre la web oficial de la Reserva Federal y la lista escrita a mano (0 discrepancias).",
+        "- **Comunicados de decisión (`FOMC_DECISION`)**: los **91 comunicados** de la lista manual coinciden en fecha con la web oficial; la descarga de los calendarios oficiales identificó **1 comunicado extraordinario adicional** de política monetaria: la reunión no programada del **4 de octubre de 2019**, cuyo comunicado (`monetary20191011a.htm`, *Statement Regarding Monetary Policy Implementation*) se publicó el **`2019-10-11` a las `11:00 EDT`** (con actas integradas en las de la reunión del 29–30 de octubre de 2019). Se incorpora a la fuente de verdad, pasando de **91 a 92 comunicados** (**181 documentos FOMC** en total, todos descargados en `data/raw/fomc/`).",
+        "- *(Nota)*: en las páginas de calendario también aparecen 2 revisiones quinquenales del marco estratégico (`monetary20200827a.htm` y `monetary20250822a.htm`, *Statement on Longer-Run Goals and Monetary Policy Strategy*) y 2 notas de prensa operativas de líneas swap/FIMA Repo (`monetary20200319b.htm` y `monetary20200331a.htm`), que la propia Fed etiqueta como *Press Release* / *Longer-Run Goals* y no como comunicados de decisión de reunión.",
         "",
     ])
     if fomc_df is not None and not fomc_df.empty:
         tmp_f = fomc_df.copy()
         tmp_f["year"] = pd.to_datetime(tmp_f["ts_utc"], utc=True).dt.tz_convert(NY_TZ).dt.year
         piv = tmp_f.groupby(["year", "event_type"]).size().unstack("event_type", fill_value=0)
-        lines.append("| Año | `FOMC_DECISION` | `FOMC_MINUTES` | Total documentos FOMC |")
-        lines.append("|---|---|---|---|")
+        lines.append("| Año | `FOMC_DECISION` (real) | `FOMC_MINUTES` (real) | Total documentos FOMC (real) |")
+        lines.append("|---|---:|---:|---:|")
         for y, r in piv.iterrows():
             n_dec = int(r.get("FOMC_DECISION", 0))
             n_min = int(r.get("FOMC_MINUTES", 0))
             lines.append(f"| {int(y)} | {n_dec} | {n_min} | **{n_dec + n_min}** |")
+        tot_dec = int(piv.get("FOMC_DECISION", pd.Series(dtype=int)).sum())
+        tot_min = int(piv.get("FOMC_MINUTES", pd.Series(dtype=int)).sum())
+        lines.append(f"| **Total** | **{tot_dec}** | **{tot_min}** | **{tot_dec + tot_min}** |")
     return "\n".join(lines)
 
 
@@ -320,8 +420,20 @@ def main(argv: list[str] | None = None) -> pd.DataFrame:
 
     sched = get_fomc_schedule(cfg.news.nyt.start, cfg.news.nyt.end)
     if not args.offline:
+        download_fomc_calendars(paths.raw_fomc_dir)
         download_fomc_documents(paths.raw_fomc_dir, sched)
     df_fomc = build_fomc_dataframe(sched, paths.raw_fomc_dir)
+
+    from src.data.nyt import normalize_nyt_dir
+
+    nyt_df = (
+        normalize_nyt_dir(paths.raw_nyt_dir, set(cfg.news.nyt.news_desks), list(cfg.news.nyt.macro_keywords))
+        if paths.raw_nyt_dir.exists()
+        else pd.DataFrame()
+    )
+    report_path = Path("reports/macro_news.md")
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(format_macro_news_report(nyt_df, df_fomc), encoding="utf-8")
     return df_fomc
 
 

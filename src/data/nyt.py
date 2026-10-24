@@ -190,11 +190,19 @@ def main(argv: list[str] | None = None) -> pd.DataFrame:
         api_key = load_nyt_api_key()
         download_nyt_range(cfg.news.nyt.start, cfg.news.nyt.end, paths.raw_nyt_dir, api_key)
 
-    return normalize_nyt_dir(
+    nyt_df = normalize_nyt_dir(
         paths.raw_nyt_dir,
         allowed_desks=set(cfg.news.nyt.news_desks),
         macro_keywords=list(cfg.news.nyt.macro_keywords),
     )
+    from src.data.fomc import build_fomc_dataframe, format_macro_news_report, get_fomc_schedule
+
+    sched = get_fomc_schedule(cfg.news.nyt.start, cfg.news.nyt.end)
+    fomc_df = build_fomc_dataframe(sched, paths.raw_fomc_dir)
+    report_path = Path("reports/macro_news.md")
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(format_macro_news_report(nyt_df, fomc_df), encoding="utf-8")
+    return nyt_df
 
 
 if __name__ == "__main__":

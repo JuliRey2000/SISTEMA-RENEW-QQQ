@@ -1,5 +1,9 @@
 # Informe de Fase 8: Integración Mínima con $S = 4$ Segmentos (`reports/fase8_integration.md`)
 
+## Origen de las cifras (Reales vs Fixtures)
+
+- **Verificación en FIXTURES / Bundle Sintético (`src/data/synthetic.py`, `configs/smoke.yaml`)**: los conteos de tests pasados y la ejecución end-to-end del modo smoke (`< 1 minuto` en CPU) provienen de **fixtures unitarios y del generador sintético en memoria** (`make_synthetic_bundle`), **no** del entrenamiento final con datos reales de Alpha Vantage.
+
 ## 1. Resumen de Cambios por Módulo
 
 | Archivo | Cambio implementado |
@@ -12,7 +16,7 @@
 | `src/features/pipeline.py` & `src/train.py` | `prepare_fold` filtra `train_pos`, `val_pos` y `test_pos` respetando `ts_close >= data.sample_start` tras calentar indicadores y FFD desde `data.start`. Las huellas (`fingerprint`) de `candle_mean_cls`, `TimeGAN` y `model_best.pt` incluyen `news_k`, `S`, `text_mode`, `switchover_date` y `art_weight`. Con `test_symbol: null`, `prepare_test_asset_fold` no se ejecuta. |
 | `src/data/synthetic.py` | `make_synthetic_bundle` genera las 4 combinaciones de categoría/segmento (`company_in`, `company_off`, `macro_in`, `macro_off`), `entity_weight` y artículos con `time_known = 0` verificados bajo la regla D7. |
 
-## 2. Verificación TDD
+## 2. Verificación TDD (sobre fixtures / datos sintéticos)
 
 - `tests/test_dataset.py`: 5/5 tests en verde (`S = 4`, `art_weight`, `HybridDataset`).
 - `tests/test_news_features.py`: 4/4 tests en verde (16 columnas, media ponderada por `entity_weight`, normalización por régimen, validación de cobertura `MIN_PROBS_COVERAGE`).
@@ -21,5 +25,4 @@
 - `tests/test_timegan.py`: 5/5 tests en verde (`CondProjector` y `build_conditions` con `S = 4`).
 - `tests/test_trainer.py`: 2/2 tests en verde.
 - `tests/test_pipeline.py`: 2/2 tests en verde (`make_synthetic_bundle` con D7 y `prepare_fold` con `data.sample_start`).
-- `tests/test_train_smoke.py`: 6/6 tests en verde (ejecución completa en CPU < 1 minuto y reanudación con huellas actualizadas).
-
+- `tests/test_train_smoke.py`: 6/6 tests en verde (ejecución completa en CPU < 1 minuto con bundle sintético y reanudación con huellas actualizadas).

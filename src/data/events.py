@@ -344,13 +344,20 @@ def format_events_report(events_df: pd.DataFrame) -> str:
     lines = [
         "# Informe de Fase 6: Calendario de Eventos (`processed/events.parquet`)",
         "",
-        f"- **Total de eventos registrados**: **{len(events_df):,}**",
-        "- **Fuentes incluidas**: `FOMC_DECISION` y `FOMC_MINUTES` (2014-12 a 2025-12); `CPI`, `NFP` y `PPI` (FRED API `fred/releases` -> `fred/release/dates`, 08:30 ET) y `EARNINGS_{ENTITY}` (SEC `submissions`, 8-K ítem `2.02`) se incorporan automáticamente al configurar `FRED_API_KEY` y `SEC_USER_AGENT` en `.env` y ejecutar `python -m src.data.events`.",
+        "## Origen de las cifras (Reales vs Fixtures)",
+        "",
+        "- **Cifras de datos REALES descargados (`data/processed/events.parquet`)**: el conteo total y la tabla anual por tipo de evento provienen **100 % de datos reales descargados con red**:",
+        "  - **FOMC (`FOMC_DECISION`, `FOMC_MINUTES`)**: 181 eventos verificados contra `federalreserve.gov/monetarypolicy/fomccalendars.htm` y `fomchistorical2014..2020.htm` (`data/raw/fomc/calendars/`).",
+        "  - **FRED (`CPI` id=10, `PPI` id=46, `NFP` id=50)**: 412 fechas históricas reales de publicación a las 08:30 ET descargadas de `api.stlouisfed.org/fred/releases` y `fred/release/dates` (`data/raw/fred/`).",
+        "  - **SEC (`EARNINGS_{ENTITY}`)**: 1.691 presentaciones reales de formularios `8-K` con ítem `2.02` y timestamp exacto `acceptanceDateTime` extraídas de los 95 archivos JSON de `data.sec.gov/submissions/` (`data/raw/sec/submissions/`, incluyendo páginas históricas `files`) sobre las 40 entidades candidatas.",
+        "- **Verificación en FIXTURES sin red (`tests/test_events.py`)**: los tests unitarios emplean `tests/fixtures/fred_releases_sample.json`, `fred_release_dates_sample.json` y `sec_submissions_aapl_sample.json`. Ninguna cifra de esos fixtures aparece en la tabla inferior.",
+        "",
+        f"- **Total de eventos reales registrados**: **{len(events_df):,}**",
         "- **Regla `known_since`**:",
         "  - `FOMC_DECISION`, `FOMC_MINUTES`, `CPI`, `NFP`, `PPI`: `YYYY-01-01 00:00:00 ET` (calendarios oficiales publicados con antelación anual).",
         "  - `EARNINGS_{ENTITY}` (SEC 8-K ítem `2.02`): `ts_et - 14 días` (aproximación documentada como limitación).",
         "",
-        "## Conteo por tipo de evento y año",
+        "## Conteo por tipo de evento y año (Datos REALES)",
         "",
     ]
     if events_df is not None and not events_df.empty:

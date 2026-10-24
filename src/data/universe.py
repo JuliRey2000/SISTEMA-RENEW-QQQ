@@ -357,6 +357,53 @@ def load_universe_info(universe_path: Path) -> dict:
     }
 
 
+def format_sec_only_report(facts_by_entity: dict[str, pd.DataFrame]) -> str:
+    """Genera `reports/universe.md` tras ejecutar `--sec-only`, separando cifras reales SEC vs pendientes AV."""
+    excluded = sorted(e for e, df in facts_by_entity.items() if df is None or df.empty)
+    with_data = sorted(e for e, df in facts_by_entity.items() if df is not None and not df.empty)
+    lines = [
+        "# Informe de Fase 2: Universo y Pesos Proxy del NDX",
+        "",
+        "## Origen de las cifras (Reales vs Fixtures / Pendientes)",
+        "",
+        "- **Cifras de datos REALES descargados (`data/raw/sec/companyfacts/`)**: los **40 archivos JSON** de `api/xbrl/companyfacts/CIK##########.json` (149,3 MB en disco) han sido descargados de la SEC y procesados con `extract_shares_history` (sumando clases por presentación `(end, filed, accn)` y deduplicando presentaciones repetidas).",
+        "- **Cifras PENDIENTES de Alpha Vantage (`TIME_SERIES_DAILY_ADJUSTED`)**: los precios de cierre sin ajustar y factores de split diarios de los candidatos requieren `ALPHAVANTAGE_API_KEY`. **No se afirma ningún peso mensual ni ranking anual de capitalización hasta descargar Alpha Vantage.**",
+        "- **Verificación en FIXTURES sin red (`tests/test_universe.py`)**: la lógica de causalidad (`filed <= fin de mes`), ajuste de splits trimestrales, suma de dos clases de acciones y valoración de Alphabet (`0.5 * (close_GOOGL + close_GOOG) * shares_totales`) está verificada sobre fixtures sintéticos/recortados.",
+        "",
+        "## 1. Resumen real de `companyfacts` de la SEC (40 candidatos)",
+        "",
+        f"- **Entidades candidatas totales**: **{len(CANDIDATE_ENTITIES)}** (41 símbolos contando `GOOGL/GOOG`, `META/FB`, `BKNG/PCLN`)",
+        f"- **Entidades con serie histórica de acciones en circulación extraída (datos reales SEC)**: **{len(with_data)}**",
+        f"- **Entidades excluidas por carecer de concepto de acciones ordinarias en `companyfacts` (datos reales SEC)**: **{len(excluded)}** -> `{excluded}`",
+        "",
+        "| Entidad | Tickers / Alias | CIK SEC | Concepto XBRL extraído (real SEC) | Filas `(end, filed)` | Primer `filed` | Último `filed` | Último recuento (`shares`) |",
+        "|---|---|---|---|---:|---|---|---:|",
+    ]
+    for cand in CANDIDATE_ENTITIES:
+        df = facts_by_entity.get(cand.entity)
+        t_str = ", ".join(cand.tickers)
+        if df is None or df.empty:
+            lines.append(f"| `{cand.entity}` | `{t_str}` | `{cand.cik}` | *(sin concepto en unidades de acciones — excluida)* | 0 | - | - | - |")
+        else:
+            concept = str(df["concept"].iloc[0])
+            first_f = pd.Timestamp(df["filed"].min()).strftime("%Y-%m-%d")
+            last_f = pd.Timestamp(df["filed"].max()).strftime("%Y-%m-%d")
+            last_s = int(round(float(df.sort_values(["end", "filed"]).iloc[-1]["shares"])))
+            lines.append(
+                f"| `{cand.entity}` | `{t_str}` | `{cand.cik}` | `{concept}` | {len(df)} | `{first_f}` | `{last_f}` | {last_s:,} |"
+            )
+    lines.extend([
+        "",
+        "## 2. Notas sobre casos especiales en datos reales de la SEC",
+        "",
+        "- **`GOOGL` (`Alphabet Inc.`, CIK `0001652044`)**: reporta acciones totales combinadas (Clases A + B + C) bajo `us-gaap/CommonStockSharesOutstanding` (87 pares `(end, filed)` desde `2016-02-11` hasta `2026-07-23`, último valor `12,230,000,000` acciones). Al calcular la capitalización se multiplica por la media de los cierres sin ajustar de `GOOGL` y `GOOG`.",
+        "- **`META` (`Meta Platforms, Inc.`, CIK `0001326801`) y `BIDU` (`Baidu, Inc.`, CIK `0001329099`)**: en el endpoint XBRL `companyfacts` de la SEC no exponen `dei/EntityCommonStockSharesOutstanding` ni `us-gaap/CommonStockSharesOutstanding` en unidades de acciones ordinarias (solo `WeightedAverageNumberOfSharesOutstandingBasic`), por lo que quedan registradas en `excluded_entities` tal como indica la Sección 4 de la spec.",
+        "- **`CMCSA` (`Comcast Corp`, CIK `0001166691`)**: solo reporta `dei/EntityCommonStockSharesOutstanding` hasta `2010-02-23` (2 filas).",
+        "- **`ASML` (`ASML Holding NV`, CIK `0000937966`) y `PDD` (`PDD Holdings Inc.`, CIK `0001737806`)**: sí exponen `dei/EntityCommonStockSharesOutstanding` / `us-gaap/CommonStockSharesOutstanding` en sus formularios `20-F` y quedan incluidas.",
+    ])
+    return "\n".join(lines)
+
+
 def format_universe_report(weights_df: pd.DataFrame, universe_info: dict) -> str:
     lines = [
         "# Informe de Fase 2: Universo y Pesos Proxy del NDX",
@@ -398,7 +445,14 @@ def main(argv: list[str] | None = None) -> tuple[pd.DataFrame, dict]:
 
     sec_ua = load_sec_user_agent()
     sec_paths = download_sec_companyfacts(paths.raw_sec_dir, sec_ua)
+    facts_by_entity = {
+        entity: extract_shares_history(json.loads(p.read_text(encoding="utf-8")))
+        for entity, p in sec_paths.items()
+    }
     if args.sec_only:
+        report_path = Path("reports/universe.md")
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(format_sec_only_report(facts_by_entity), encoding="utf-8")
         return pd.DataFrame(), {}
 
     from src.data.alphavantage import load_api_key

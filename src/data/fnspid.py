@@ -156,14 +156,20 @@ def format_fnspid_audit_report(news: pd.DataFrame) -> str:
     lines = [
         "# Informe de Fase 3: Auditoría de FNSPID (2014-12 a 2023-12)",
         "",
-        f"- **Total de artículos únicos**: **{len(df):,}**",
-        f"- **Fecha del último artículo (`ts_utc`)**: `{last_ts}`",
-        f"- **Artículos por día (mediana / p90)**: **{med_daily:.1f}** / **{p90_daily:.1f}**",
+        "## Origen de las cifras (Reales vs Fixtures / Universo)",
         "",
-        "## 1. Artículos únicos por año y porcentaje con `time_known = 1`",
+        "- **Cifras de datos REALES descargados (`data/processed/news_ndx.parquet`)**: todas las tablas y métricas de este informe provienen del procesamiento completo por chunks del corpus oficial **`Zihan1004/FNSPID`** (`Stock_news/nasdaq_exteral_data.csv`, **23.232.979.597 bytes = 21,64 GiB** en `data/raw/fnspid/`) descargado con red de Hugging Face, **no de fixtures**.",
+        "- **Alcance del filtro de símbolos**: dado que los pesos mensuales proxy requieren precios de Alpha Vantage (pendientes de descargar), este parquet está filtrado sobre el **superconjunto completo de 40 entidades candidatas (41 símbolos contando alias `META/FB`, `BKNG/PCLN`, `GOOGL/GOOG`)**. Cuando se genere `processed/news_universe.json` con los precios de Alpha Vantage, se restringirá al subconjunto top-20 `U`.",
+        "- **Verificación en FIXTURES sin red (`tests/test_fnspid.py`)**: los tests unitarios de deduplicación, marcas horarias y esquema usan CSV sintéticos generados en `tmp_path`.",
         "",
-        "| Año | Artículos únicos | `% time_known = 1` | Longitud mediana `Article` (chars) |",
-        "|---|---|---|---|",
+        f"- **Total de artículos únicos (datos reales FNSPID)**: **{len(df):,}**",
+        f"- **Fecha del último artículo (`ts_utc`, datos reales FNSPID)**: `{last_ts}`",
+        f"- **Artículos por día (mediana / p90, datos reales FNSPID)**: **{med_daily:.1f}** / **{p90_daily:.1f}**",
+        "",
+        "## 1. Artículos únicos por año y porcentaje con `time_known = 1` (Datos REALES)",
+        "",
+        "| Año | Artículos únicos (real) | `% time_known = 1` (real) | Longitud mediana `Article` (chars, real) |",
+        "|---|---:|---:|---:|",
     ]
     for y, row in by_year.iterrows():
         lines.append(f"| {int(y)} | {int(row['articulos']):,} | {row['time_known_pct']:.1f} % | {int(row['article_len_med']):,} |")

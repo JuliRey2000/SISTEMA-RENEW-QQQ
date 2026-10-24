@@ -6,7 +6,14 @@ import pandas as pd
 import pytest
 
 from src.config import load_config
-from src.data.fomc import build_fomc_dataframe, extract_first_sentence, get_fomc_schedule, parse_fomc_document_html
+from src.data.fomc import (
+    FOMC_MEETINGS,
+    build_fomc_dataframe,
+    extract_first_sentence,
+    get_fomc_schedule,
+    parse_fomc_calendars_html,
+    parse_fomc_document_html,
+)
 from src.data.nyt import filter_nyt_docs, normalize_nyt_dir
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -83,15 +90,34 @@ def test_fomc_parser_and_historical_schedule():
     sched = get_fomc_schedule("2014-12-01", "2025-12-31")
     decisions = sched[sched["event_type"] == "FOMC_DECISION"]
     minutes = sched[sched["event_type"] == "FOMC_MINUTES"]
-    # 8 reuniones ordinarias por año (2015..2025 = 88) + 1 en dic 2014 + 2 extraordinarias en marzo 2020 = 91 decisiones
-    assert len(decisions) >= 90
-    assert len(minutes) >= 88
+    # 8 reuniones ordinarias por año (2015..2025 = 88) + 1 en dic 2014 + 1 extra en oct 2019 + 2 extra en mar 2020 = 92 decisiones
+    assert len(decisions) == 92
+    assert len(minutes) == 89
+    dec_2019 = decisions[pd.to_datetime(decisions["date"]).dt.year == 2019]
+    assert len(dec_2019) == 9
     dec_2020 = decisions[pd.to_datetime(decisions["date"]).dt.year == 2020]
-    assert len(dec_2020) == 10  # 8 ordinarias + 2 extraordinarias (3 y 15 de marzo de 2020)
+    assert len(dec_2020) == 10  # 7 ordinarias + 3 extraordinarias (3, 15 y 23 de marzo de 2020)
 
     df_fomc = build_fomc_dataframe(sched)
     assert len(df_fomc) == len(sched)
     assert (df_fomc["source"] == "fomc").all()
     assert (df_fomc["category"] == "macro").all()
     assert (df_fomc["time_known"] == 1).all()
+
+
+def test_parse_fomc_calendars_html_matches_schedule():
+    sample_pages = {
+        "2019": '<p><a href="/newsevents/pressreleases/monetary20191011a.htm">Statement</a> (Released October 11, 2019)</p>',
+        "2020": (
+            '<p><a href="/newsevents/pressreleases/monetary20200315a.htm">Statement</a></p>'
+            '<p>Minutes (Released April 08, 2020): <a href="/monetarypolicy/fomcminutes20200315.htm">HTML</a></p>'
+            '<p><a href="/newsevents/pressreleases/monetary20200827a.htm">Statement on Longer-Run Goals and Monetary Policy Strategy</a></p>'
+        ),
+    }
+    stmts, mins = parse_fomc_calendars_html(sample_pages)
+    assert "2019-10-11" in stmts
+    assert "2020-03-15" in stmts
+    assert "2020-08-27" not in stmts
+    assert mins["2020-03-15"] == "2020-04-08"
+
 

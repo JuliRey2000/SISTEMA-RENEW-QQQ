@@ -2,6 +2,12 @@
 
 Fecha: 2026-10-23
 
+## Origen de las cifras (Reales vs Fixtures)
+
+- **Datos REALES en disco**: el archivo de referencia `data/processed/qqq_30min_databento.parquet` (**874.788 bytes**, 24.969 velas reales de `XNAS.ITCH` entre `2018-05-01` y `2025-12-31`) y su `.meta.json` (**68 bytes**) son artefactos reales generados previamente desde Databento.
+- **Parámetros de configuración**: los valores de pliegues, topes `k_*`, fechas y `request_sleep_s` son constantes deterministas de `configs/default.yaml` y `configs/smoke.yaml`.
+- **Alpha Vantage**: **no se afirma ningún resultado de Alpha Vantage** en esta fase (`ALPHAVANTAGE_API_KEY` pendiente de activación).
+
 ## Cambios realizados
 
 1. **`configs/default.yaml`**:
@@ -16,8 +22,7 @@ Fecha: 2026-10-23
    - Añadidos `raw_av_dir(asset, interval)`, `raw_av_news_dir`, `raw_nyt_dir`, `raw_fomc_dir`, `raw_sec_dir`, `raw_fred_dir`.
    - Añadidos `news_company`, `news_macro`, `news_all`, `news_av`, `news_overlap`, `emb_overlap_dir`, `events`, `ndx_weights`, `news_universe` y `processed_ohlcv_databento`.
    - Se preservan intactas las rutas de Databento (`raw/qqq_1m/`, `raw/qqq_30min/`).
-4. **Respaldo de referencia Databento**:
-   - `data/processed/qqq_30min.parquet` renombrado a `data/processed/qqq_30min_databento.parquet` (634 680 bytes) junto con `data/processed/qqq_30min_databento.meta.json`.
+4. **Respaldo de referencia Databento (dato real)**:
+   - `data/processed/qqq_30min.parquet` preservado en `data/processed/qqq_30min_databento.parquet` (874.788 bytes) junto con `data/processed/qqq_30min_databento.meta.json`.
 5. **`.env.example`**:
    - Añadidas las variables `ALPHAVANTAGE_API_KEY`, `NYT_API_KEY`, `FRED_API_KEY` y `SEC_USER_AGENT`.
-
