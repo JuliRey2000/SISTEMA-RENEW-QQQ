@@ -155,7 +155,19 @@ def download_sec_companyfacts(
 
 
 def extract_shares_history(companyfacts_json: dict) -> pd.DataFrame:
-    """Extrae la serie histórica de acciones en circulación (DEI, US-GAAP o equivalente IFRS)."""
+    """Extrae la serie histórica de acciones en circulación (DEI, US-GAAP o equivalente IFRS).
+
+    Agregación por `(end, filed)`:
+    - Dentro de una misma presentación (`accn`) se **suman** todas las filas, que
+      corresponden a las distintas clases de acciones (p. ej. Clase A + Clase B).
+    - Entre presentaciones distintas con el mismo `(end, filed)` (10-K y 10-K/A el
+      mismo día, o 10-Q y 8-K que repiten la cifra) se toma el **máximo**: son el
+      mismo dato duplicado y sumarlos lo contaría dos veces. Ocurre en los
+      companyfacts reales (AAPL, GOOGL, AMD, CHTR, BKNG, SBUX).
+    - Las filas idénticas `(accn, end, val)` se cuentan una vez. Limitación: dos
+      clases con exactamente el mismo número de acciones en la misma presentación
+      se contarían una sola vez.
+    """
     facts = (companyfacts_json or {}).get("facts") or {}
     for taxonomy, concept in SHARES_CONCEPTS:
         node = (facts.get(taxonomy) or {}).get(concept)
@@ -179,13 +191,17 @@ def extract_shares_history(companyfacts_json: dict) -> pd.DataFrame:
             rows.append({
                 "end": pd.Timestamp(end_str),
                 "filed": pd.Timestamp(filed_str),
+                "accn": str(item.get("accn") or ""),
                 "shares": float(val),
                 "concept": f"{taxonomy}/{concept}",
             })
         if rows:
-            df = pd.DataFrame(rows)
+            df = pd.DataFrame(rows).drop_duplicates(subset=["accn", "end", "shares"])
+            # 1) suma de clases dentro de cada presentación
+            per_filing = df.groupby(["end", "filed", "concept", "accn"], as_index=False)["shares"].sum()
+            # 2) presentaciones duplicadas del mismo (end, filed): mismo dato, no se suma
             df = (
-                df.groupby(["end", "filed", "concept"], as_index=False)["shares"]
+                per_filing.groupby(["end", "filed", "concept"], as_index=False)["shares"]
                 .max()
                 .sort_values(["filed", "end"])
                 .reset_index(drop=True)
@@ -266,16 +282,14 @@ def compute_monthly_weights_and_universe(
                 continue
 
             if entity == "GOOGL":
+                # `shares` ya es el total de todas las clases (A + B + C); se valora
+                # al precio medio de las dos clases cotizadas (GOOGL y GOOG).
                 c_googl = _close_at_month_end(daily_by_ticker.get("GOOGL"), m_end)
                 c_goog = _close_at_month_end(daily_by_ticker.get("GOOG"), m_end)
-                if c_googl is not None and c_goog is not None:
-                    mcap = (c_googl + c_goog) * shares
-                elif c_googl is not None:
-                    mcap = c_googl * shares
-                elif c_goog is not None:
-                    mcap = c_goog * shares
-                else:
+                prices = [c for c in (c_googl, c_goog) if c is not None and c > 0]
+                if not prices:
                     continue
+                mcap = float(np.mean(prices)) * shares
             else:
                 close_px = None
                 for t in cand.tickers:

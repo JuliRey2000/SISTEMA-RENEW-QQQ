@@ -44,6 +44,63 @@ def test_extract_shares_history_dei_ifrs_and_empty():
     assert df_empty.empty
 
 
+def test_extract_shares_history_sums_share_classes_within_filing():
+    """Entidad con dos clases: se suman por (end, filed); un duplicado de otra presentación no se suma."""
+    two_class_json = {
+        "facts": {
+            "dei": {
+                "EntityCommonStockSharesOutstanding": {
+                    "units": {
+                        "shares": [
+                            # 10-Q: Clase A + Clase B en la misma presentación
+                            {"end": "2021-03-31", "filed": "2021-04-29", "val": 2_400_000_000, "accn": "0001-21-000010", "form": "10-Q"},
+                            {"end": "2021-03-31", "filed": "2021-04-29", "val": 440_000_000, "accn": "0001-21-000010", "form": "10-Q"},
+                            # 10-Q/A del mismo día que repite las mismas cifras: no debe duplicarlas
+                            {"end": "2021-03-31", "filed": "2021-04-29", "val": 2_400_000_000, "accn": "0001-21-000011", "form": "10-Q/A"},
+                            {"end": "2021-03-31", "filed": "2021-04-29", "val": 440_000_000, "accn": "0001-21-000011", "form": "10-Q/A"},
+                            # Siguiente trimestre
+                            {"end": "2021-06-30", "filed": "2021-07-29", "val": 2_390_000_000, "accn": "0001-21-000020", "form": "10-Q"},
+                            {"end": "2021-06-30", "filed": "2021-07-29", "val": 430_000_000, "accn": "0001-21-000020", "form": "10-Q"},
+                        ]
+                    }
+                }
+            }
+        }
+    }
+    df = extract_shares_history(two_class_json)
+    assert len(df) == 2
+    assert df["shares"].tolist() == pytest.approx([2_840_000_000.0, 2_820_000_000.0])
+    assert shares_at_month_end(df, pd.Timestamp("2021-05-31")) == pytest.approx(2_840_000_000.0)
+    assert shares_at_month_end(df, pd.Timestamp("2021-07-31")) == pytest.approx(2_820_000_000.0)
+
+
+def test_googl_market_cap_uses_mean_class_price_times_total_shares():
+    total_shares = 6_700_000_000  # A + B + C ya agregadas por la SEC
+    googl_json = {"facts": {"us-gaap": {"CommonStockSharesOutstanding": {"units": {"shares": [
+        {"end": "2021-06-30", "filed": "2021-07-28", "val": total_shares, "accn": "x"},
+    ]}}}}}
+    other_json = {"facts": {"dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": [
+        {"end": "2021-06-30", "filed": "2021-07-20", "val": 1_000_000_000, "accn": "y"},
+    ]}}}}}
+    ts = pd.to_datetime(["2021-07-30"])
+    daily = {
+        "GOOGL": pd.DataFrame({"timestamp": ts, "close": [2700.0], "split_coefficient": [1.0]}),
+        "GOOG": pd.DataFrame({"timestamp": ts, "close": [2710.0], "split_coefficient": [1.0]}),
+        "MSFT": pd.DataFrame({"timestamp": ts, "close": [1000.0], "split_coefficient": [1.0]}),
+    }
+    weights_df, _ = compute_monthly_weights_and_universe(
+        facts_by_entity={"GOOGL": extract_shares_history(googl_json), "MSFT": extract_shares_history(other_json)},
+        daily_by_ticker=daily,
+        start_month="2021-07",
+        end_month="2021-07",
+        top_n=2,
+    )
+    mcap_googl = 0.5 * (2700.0 + 2710.0) * total_shares
+    mcap_msft = 1000.0 * 1_000_000_000
+    w = weights_df.set_index("entity")["weight"]
+    assert w["GOOGL"] == pytest.approx(mcap_googl / (mcap_googl + mcap_msft))
+
+
 def test_shares_at_month_end_no_lookahead_and_split_adjustment():
     aapl_json = json.loads((FIXTURES / "sec_companyfacts_aapl.json").read_text(encoding="utf-8"))
     shares_df = extract_shares_history(aapl_json)
