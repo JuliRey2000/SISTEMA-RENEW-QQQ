@@ -171,3 +171,31 @@ def test_cambiar_cv_test_start_reentrena_y_reescribe_los_marcadores(tmp_path):
 
     ffd_despues = json.loads((root / "artifacts" / "ffd.json").read_text(encoding="utf-8"))
     assert ffd_despues["train_end"] != ffd_antes["train_end"]  # d de FFD recalculado sobre el nuevo tramo
+
+
+def test_done_marker_is_cleared_before_retraining_and_embeddings_content_is_fingerprinted(tmp_path):
+    """Un checkpoint a medio escribir no puede quedar validado por el marcador de otra ejecución."""
+    import numpy as np
+
+    from src.train import can_resume, clear_done, emb_fingerprint, mark_done
+
+    ckpt = tmp_path / "model_best.pt"
+    ckpt.write_bytes(b"pesos de la ejecucion A")
+    mark_done(ckpt, "huella-A")
+    assert can_resume(ckpt, "huella-A")
+
+    # Empieza la ejecución B (otra configuración) y sobrescribe el checkpoint...
+    clear_done(ckpt)
+    ckpt.write_bytes(b"pesos parciales de la ejecucion B")
+    # ...y se interrumpe antes de mark_done: ni A ni B pueden reanudar esos pesos
+    assert not can_resume(ckpt, "huella-A") and not can_resume(ckpt, "huella-B")
+    clear_done(tmp_path / "no_existe.pt")  # idempotente
+
+    # Misma forma, contenido distinto (embeddings regenerados con otro texto o modelo)
+    rng = np.random.default_rng(0)
+    emb_a = rng.normal(size=(500, 8)).astype(np.float16)
+    emb_b = emb_a.copy()
+    emb_b[250] += 1
+    assert emb_fingerprint(emb_a) == emb_fingerprint(emb_a.copy())
+    assert emb_fingerprint(emb_a) != emb_fingerprint(emb_b)
+    assert emb_fingerprint(np.zeros((0, 8), dtype=np.float16)) != emb_fingerprint(emb_a)

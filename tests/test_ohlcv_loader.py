@@ -89,3 +89,33 @@ def test_ohlcv_loader_av_1m_source_writes_meta(tmp_path, grid_2021q1):
     meta_path = tmp_path / "processed" / "qqq_30min.meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     assert meta == {"bar_label": "end", "provider": "alphavantage", "source": "av_1m"}
+
+
+def test_build_processed_fails_on_missing_months_when_complete_is_required(tmp_path):
+    """Una descarga interrumpida no puede acabar en meses enteros de velas planas imputadas."""
+    import pytest
+
+    from src.data.calendar import build_rth_grid
+    from src.data.ohlcv_loader import build_processed
+
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+    grid = build_rth_grid("2021-01-04", "2021-01-29", 30)
+    ts_start = (grid["ts_close"] - pd.Timedelta(minutes=30)).dt.tz_localize(None)
+    month = pd.DataFrame({"timestamp": ts_start, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 10})
+    month.to_parquet(raw_dir / "2021-01.parquet", index=False)
+
+    out = tmp_path / "processed" / "qqq_30min.parquet"
+    with pytest.raises(RuntimeError, match="Faltan 2 meses"):
+        build_processed(raw_dir, out, "2021-01-04", "2021-03-31", require_complete=True)
+    assert not out.exists()
+
+    # Mes presente pero con una sesión entera sin velas: también se rechaza
+    holed = month[month["timestamp"].dt.day != 15]
+    holed.to_parquet(raw_dir / "2021-01.parquet", index=False)
+    with pytest.raises(RuntimeError, match="sin ninguna vela real"):
+        build_processed(raw_dir, out, "2021-01-04", "2021-01-29", require_complete=True)
+
+    # Sin la exigencia (Databento, --allow-missing) se conserva el comportamiento anterior
+    df = build_processed(raw_dir, out, "2021-01-04", "2021-03-31")
+    assert out.exists() and bool(df["imputed"].any())

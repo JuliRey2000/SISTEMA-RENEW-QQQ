@@ -113,3 +113,195 @@ def test_normalize_av_news_deduplicates_and_assigns_categories(tmp_path):
     rep = format_av_news_report(df, n_calls=5, top10_entities=["AAPL"])
     assert "Llamadas API empleadas" in rep
 
+
+
+# --- Capa HTTP, partición dentro del día y controles del informe -----------------------
+
+class _FakeSession:
+    """Sesión falsa de requests: devuelve en orden los textos dados."""
+
+    def __init__(self, texts):
+        self.texts = list(texts)
+        self.calls = 0
+
+    def get(self, url, params=None, timeout=None):
+        self.calls += 1
+        text = self.texts.pop(0)
+
+        class _Resp:
+            def raise_for_status(self_inner):
+                return None
+
+        resp = _Resp()
+        resp.text = text
+        return resp
+
+
+TRAP_FEED = json.dumps({"items": "2", "feed": [
+    {"title": "Netflix raises price of its Premium plan", "url": "http://x/1", "time_published": "20240610T120000"},
+    {"title": "Notable Option Activity: 2,375 Calls per second", "url": "http://x/2", "time_published": "20240610T130000"},
+]})
+
+
+def test_fetch_accepts_feeds_whose_headlines_look_like_api_notices():
+    """B1: un feed válido nunca se confunde con un aviso de límite o de endpoint premium."""
+    from src.data.av_news import make_av_news_fetch
+
+    session = _FakeSession([TRAP_FEED])
+    fetch = make_av_news_fetch("CLAVE", session=session, sleep_fn=lambda _: None)
+    payload = fetch({"tickers": "NFLX"})
+    assert len(payload["feed"]) == 2 and session.calls == 1
+
+
+def test_fetch_retries_unknown_notices_and_never_returns_a_payload_without_feed():
+    from src.data.av_news import make_av_news_fetch
+
+    note = '{"Note": "Our standard API call frequency is 75 calls per minute."}'
+    session = _FakeSession([note, TRAP_FEED])
+    sleeps = []
+    fetch = make_av_news_fetch("CLAVE", session=session, retry_backoff_s=1.0, sleep_fn=sleeps.append)
+    assert len(fetch({"tickers": "NFLX"})["feed"]) == 2
+    assert sleeps == [1.0]
+
+    unknown = '{"Information": "Please contact premium@alphavantage.co, key CLAVE"}'
+    session = _FakeSession([unknown] * 3)
+    fetch = make_av_news_fetch("CLAVE", session=session, max_retries=2, retry_backoff_s=0.0, sleep_fn=lambda _: None)
+    with pytest.raises(RuntimeError, match="unknown_info") as info:
+        fetch({"tickers": "AAPL"})
+    assert session.calls == 3 and "CLAVE" not in str(info.value)
+
+    session = _FakeSession(['{"Error Message": "the parameter apikey is invalid or missing"}'])
+    fetch = make_av_news_fetch("CLAVE", session=session, sleep_fn=lambda _: None)
+    with pytest.raises(RuntimeError, match="error"):
+        fetch({"tickers": "AAPL"})
+
+
+def test_invalid_inputs_window_is_stored_as_marked_empty_and_reported(tmp_path):
+    from src.data.av_news import make_av_news_fetch, scan_raw_windows
+
+    session = _FakeSession(['{"Information": "Invalid inputs. Please refer to the API documentation."}'])
+    fetch = make_av_news_fetch("CLAVE", session=session, sleep_fn=lambda _: None)
+    n = download_window_recursive(
+        tmp_path / "FB", "tickers", "FB", pd.Timestamp("2024-06-01"), pd.Timestamp("2024-06-30"),
+        lambda kind, name, t_from, t_to: fetch({kind: name, "time_from": t_from, "time_to": t_to}),
+        sleep_s=0.0,
+    )
+    assert n == 1
+    stats = scan_raw_windows(tmp_path)
+    assert stats["windows"] == 1 and stats["api_empty"] == ["FB/20240601T0000_20240630T2359"]
+
+
+def test_response_without_feed_is_never_persisted(tmp_path):
+    def fetch_without_feed(kind, name, t_from, t_to):
+        return {"Information": "algo raro"}
+
+    with pytest.raises(RuntimeError, match="sin `feed`"):
+        download_window_recursive(
+            tmp_path / "AAPL", "tickers", "AAPL", pd.Timestamp("2024-06-01"), pd.Timestamp("2024-06-30"),
+            fetch_without_feed, sleep_s=0.0,
+        )
+    assert list((tmp_path / "AAPL").glob("*.json")) == []
+
+
+def test_saturated_day_is_split_within_the_day_down_to_the_minute(tmp_path):
+    """M2: con sort=EARLIEST una ventana diaria de 1000 perdía la sesión de EE. UU."""
+    from src.data.av_news import scan_raw_windows
+
+    calls = []
+
+    def fake_fetch(kind, name, t_from, t_to):
+        calls.append((t_from, t_to))
+        # Toda ventana que contenga las 14:00 sigue saturada, hasta aislar ese minuto
+        n = 1000 if t_from <= "20240612T1400" <= t_to else 3
+        return {"feed": [{"url": f"http://x/{t_from}/{i}", "time_published": "20240612T140000"} for i in range(n)]}
+
+    n_calls = download_window_recursive(
+        tmp_path / "topic_x", "topics", "x", pd.Timestamp("2024-06-12"), pd.Timestamp("2024-06-12"),
+        fake_fetch, sleep_s=0.0,
+    )
+    saved = sorted(p.name for p in (tmp_path / "topic_x").glob("*.json"))
+    # La jornada queda cubierta entera y sin solapes, de 00:00 a 23:59
+    assert saved[0].startswith("20240612T0000_") and saved[-1].endswith("_20240612T2359.json")
+    bounds = [name[:-5].split("_") for name in saved]
+    for (_, prev_to), (next_from, _) in zip(bounds, bounds[1:]):
+        prev_end = pd.to_datetime(prev_to, format="%Y%m%dT%H%M")
+        assert pd.to_datetime(next_from, format="%Y%m%dT%H%M") == prev_end + pd.Timedelta(minutes=1)
+    assert "20240612T1400_20240612T1400.json" in saved
+    stats = scan_raw_windows(tmp_path)
+    assert stats["truncated"] == ["topic_x/20240612T1400_20240612T1400"]
+    assert n_calls == len(calls) and n_calls > len(saved)
+
+    def must_not_call(kind, name, t_from, t_to):
+        raise AssertionError("No debe volver a llamar")
+
+    again = download_window_recursive(
+        tmp_path / "topic_x", "topics", "x", pd.Timestamp("2024-06-12"), pd.Timestamp("2024-06-12"),
+        must_not_call, sleep_s=0.0,
+    )
+    assert again == 0
+
+
+def test_probe_is_inconclusive_when_api_returns_no_articles(tmp_path):
+    report_path = tmp_path / "av_news_probe.md"
+    with pytest.raises(RuntimeError, match="no concluyente"):
+        run_probe(lambda params: {"feed": [], "_av_info": "Invalid inputs."}, report_path)
+    text = report_path.read_text(encoding="utf-8")
+    assert "SONDA NO CONCLUYENTE" in text and "coherente con D4" not in text
+
+
+def test_normalize_marks_midnight_as_unknown_time_and_skips_bookkeeping_files(tmp_path):
+    raw_dir = tmp_path / "raw" / "av_news"
+    (raw_dir / "AAPL").mkdir(parents=True)
+    (raw_dir / "_calls.json").write_text('{"calls": 7}', encoding="utf-8")
+    (raw_dir / "AAPL" / "roto.json").write_text("{no es json", encoding="utf-8")
+    feed = {"feed": [
+        {"title": "Solo fecha", "url": "http://x/a", "time_published": "20240610T000000",
+         "ticker_sentiment": [{"ticker": "AAPL", "relevance_score": "0.9"}]},
+        {"title": "Con hora", "url": "http://x/b", "time_published": "20240610T133000",
+         "ticker_sentiment": [{"ticker": "AAPL", "relevance_score": "0.9"}]},
+        {"title": "", "url": "http://x/c", "time_published": "20240610T140000"},
+    ]}
+    (raw_dir / "AAPL" / "20240601T0000_20240630T2359.json").write_text(json.dumps(feed), encoding="utf-8")
+    df = normalize_av_news(raw_dir, tmp_path / "news_av.parquet", frozenset({"AAPL"}))
+    assert df["title"].tolist() == ["Solo fecha", "Con hora"]
+    assert df["time_known"].tolist() == [0, 1]
+    assert df["article_id"].tolist() == [0, 1]
+
+
+def test_report_has_monthly_table_and_flags_top10_gaps():
+    from src.data.av_news import missing_top10_months
+
+    df = pd.DataFrame({
+        "ts_utc": pd.to_datetime(["2024-01-15 15:00", "2024-02-15 15:00"], utc=True),
+        "category": ["company", "company"],
+        "symbols": [["AAPL"], ["FB"]],
+        "title": ["a", "b"],
+    })
+    missing = missing_top10_months(df, ["AAPL", "META"])
+    assert "AAPL:2024-01" not in missing and "AAPL:2024-02" in missing
+    # Los alias cuentan para su entidad: FB -> META
+    assert "META:2024-02" not in missing and "META:2024-01" in missing
+    rep = format_av_news_report(df, n_calls=0, top10_entities=["AAPL", "META"], n_calls_total=12)
+    assert "### 2024" in rep and "| `AAPL` | 1 | 0 |" in rep
+    assert "AAPL:2024-02" in rep and "acumuladas" in rep
+    assert "NO COMPROBADO" in format_av_news_report(df, n_calls=0)
+
+
+def test_tz_check_detects_eastern_time_labelled_as_utc():
+    from src.data.av_news import check_time_published_utc
+
+    def corpus(shift_h: float) -> pd.DataFrame:
+        rows = [
+            ("2024-05-01 18:02", "Fed holds interest rates steady, flags lack of progress"),
+            ("2024-06-12 12:31", "CPI inflation cools more than expected in May"),
+            ("2024-09-18 18:01", "Fed cuts interest rates by half a point"),
+            ("2024-12-18 19:03", "Fed lowers rates by a quarter point"),
+        ]
+        ts = pd.to_datetime([r[0] for r in rows], utc=True) + pd.Timedelta(hours=shift_h)
+        return pd.DataFrame({"ts_utc": ts, "title": [r[1] for r in rows]})
+
+    ok = check_time_published_utc(corpus(0.0))
+    assert ok["verdict"] == "compatible con UTC" and 0 <= ok["median_offset_min"] <= 5
+    bad = check_time_published_utc(corpus(-4.0))
+    assert bad["verdict"].startswith("SOSPECHA DE HORA ET")
+    assert check_time_published_utc(corpus(0.0).iloc[:1])["verdict"].startswith("NO CONCLUYENTE")

@@ -82,7 +82,8 @@ def test_phase0_default_and_smoke_config_keys():
     assert cfg.news.k_macro_in == 4
     assert cfg.news.k_macro_off == 16
     assert cfg.news.fnspid.start == "2014-12-01"
-    assert cfg.news.fnspid.end == "2023-12-31"
+    assert cfg.news.fnspid.end == "2023-12-10"
+    assert cfg.news.nyt.intraday_time is False
     assert cfg.news.av.start == "2022-03-01"
     assert cfg.news.av.end == "2025-12-31"
     assert cfg.news.av.relevance_min == 0.25

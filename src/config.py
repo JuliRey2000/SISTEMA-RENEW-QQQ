@@ -8,6 +8,8 @@ con YAML para conservar tipos (int, float, bool, listas).
 from __future__ import annotations
 
 import copy
+import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -99,6 +101,28 @@ def load_config(
                 )
         node[keys[-1]] = value
     return Config(data)
+
+
+def load_secret(name: str, placeholders: tuple[str, ...] = ("TU_KEY_AQUI",)) -> str:
+    """Lee un secreto del entorno, de `.env` o de los Secretos de Colab (en ese orden).
+
+    Devuelve cadena vacía si no existe o si sigue siendo el marcador de `.env.example`;
+    quien llama decide el mensaje de error. Nunca se registra el valor.
+    """
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    value = os.environ.get(name, "").strip()
+    if not value and "google.colab" in sys.modules:
+        try:
+            from google.colab import userdata
+
+            value = (userdata.get(name) or "").strip()
+        except Exception:  # secreto ausente o sin permiso de acceso en el notebook
+            value = ""
+    if value in placeholders:
+        return ""
+    return value
 
 
 @dataclass(frozen=True)

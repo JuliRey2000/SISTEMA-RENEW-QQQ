@@ -6,7 +6,19 @@ Componentes GRU sobre secuencias X de longitud L + H (Yoon et al., 2019):
   generator g: (ruido, c) -> Z,  critic D: (Z, c) -> R  (sin sigmoide)
 
 Condición c = [medias [CLS] de los S segmentos, one-hot decil de volatilidad],
-proyectada por capas propias del generador y del crítico (una proyección por segmento).
+proyectada por capas propias del generador y del crítico (una proyección por segmento;
+no se comparten, para que el juego adversario no mezcle gradientes).
+
+Fases: (1) reconstrucción min ||X - r(e(X))||²; (2) supervisada
+min ||e(X)_{t+1} - s(e(X)_{1..t})||²; (3) conjunta con WGAN-GP:
+  crítico:   E[D(g)] - E[D(e(X))] + λ_GP E[(||∇ D(ẑ)|| - 1)²],  ẑ = ε z + (1-ε) g
+  generador: -E[D(g)] + η_s L_sup + η_m (|μ_real - μ_syn| + |σ_real - σ_syn|)
+La penalización de gradiente impone la condición 1-Lipschitz del crítico sin
+recorte de pesos (Gulrajani et al., 2017).
+
+Nota: la penalización requiere doble backward a través de la GRU del
+crítico; cuDNN no lo soporta, por eso ese forward se ejecuta con cuDNN
+desactivado.
 """
 from __future__ import annotations
 
@@ -167,7 +179,7 @@ def train_timegan(model: TimeGAN, X: np.ndarray, C: np.ndarray, cfg: GanConfig, 
         if log_fn is not None:
             log_fn(name, value, step)
 
-    for epoch in range(cfg.epochs_ae):
+    for epoch in range(cfg.epochs_ae):  # fase 1: reconstrucción
         total = 0.0
         for x, _ in batches():
             model.zero_grad(set_to_none=True)
@@ -178,7 +190,7 @@ def train_timegan(model: TimeGAN, X: np.ndarray, C: np.ndarray, cfg: GanConfig, 
         history["recon"].append(total / n_batches)
         log("gan/recon", history["recon"][-1], epoch)
 
-    for epoch in range(cfg.epochs_sup):
+    for epoch in range(cfg.epochs_sup):  # fase 2: supervisada
         total = 0.0
         for x, _ in batches():
             model.zero_grad(set_to_none=True)
@@ -189,10 +201,12 @@ def train_timegan(model: TimeGAN, X: np.ndarray, C: np.ndarray, cfg: GanConfig, 
         history["sup"].append(total / n_batches)
         log("gan/sup", history["sup"][-1], epoch)
 
-    for epoch in range(cfg.epochs_joint):
+    for epoch in range(cfg.epochs_joint):  # fase 3: conjunta con WGAN-GP
         total_d, total_g = 0.0, 0.0
         for x, c in batches():
             seq_len = x.size(1)
+            # El embedder no cambia durante el bucle del crítico (opt_d solo actualiza los
+            # parámetros del crítico), así que z_real se calcula una vez por lote.
             with torch.no_grad():
                 z_real = model.embedder(x)
             for _ in range(cfg.n_critic):

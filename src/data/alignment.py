@@ -72,6 +72,13 @@ def align_news(news: pd.DataFrame, grid: pd.DataFrame, bar_minutes: int = 30) ->
         df["entity_weight"] = df["entity_weight"].astype("float32")
 
     df["ts_effective"] = compute_effective_timestamp(df["ts_utc"], df["time_known"])
+    # Un NaT (y cualquier artículo anterior a la rejilla) caería en la primera vela de la
+    # rejilla como si fuera una noticia fuera de horario de ese día.
+    first_open_ns = int(closes_ns[0]) - int(pd.Timedelta(minutes=bar_minutes).value) if len(closes_ns) else 0
+    before_grid = df["ts_effective"].isna() | (df["ts_effective"] < pd.Timestamp(first_open_ns, tz="UTC") - pd.Timedelta(days=4))
+    if before_grid.any():
+        log.warning("Descartados %d artículos sin fecha o anteriores al inicio de la rejilla", int(before_grid.sum()))
+        df = df.loc[~before_grid].reset_index(drop=True)
     t_ns = _to_ns(df["ts_effective"])
     pos = np.searchsorted(closes_ns, t_ns, side="right")  # primera vela con ts_close > ts_effective
     keep = pos < len(closes_ns)
@@ -98,7 +105,9 @@ def main(argv: list[str] | None = None) -> pd.DataFrame:
     logging.basicConfig(level=logging.INFO)
     cfg = load_config(args.config, args.overrides)
     paths = data_paths(cfg)
-    src_path = paths.news_all if paths.news_all.exists() else paths.news_ndx
+    if not paths.news_all.exists():
+        raise FileNotFoundError(f"No existe {paths.news_all}; ejecuta antes `python -m src.data.corpus`")
+    src_path = paths.news_all
     want_cols = ["article_id", "ts_utc", "time_known", "category", "source", "entity_weight"]
     news_full = pd.read_parquet(src_path)
     news = news_full[[c for c in want_cols if c in news_full.columns]]

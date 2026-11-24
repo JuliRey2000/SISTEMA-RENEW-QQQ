@@ -125,3 +125,39 @@ def test_dataset_rejects_positions_without_full_window(grid_2021q1):
     # Posición 9 debería funcionar
     ds = HybridDataset(x, y, np.array([9]), art_idx, art_known, emb, lookback=10, text_window=4, art_weight=art_weight)
     assert ds[0]["x_num"].shape == (10, 3)
+
+
+def test_top_k_ties_are_broken_by_weight_not_by_input_order():
+    """Todos los artículos solo-fecha de un día comparten `ts_effective`: el orden de entrada no decide."""
+    import pandas as pd
+
+    from src.features.dataset import build_article_index
+
+    ts_close = pd.Series(pd.to_datetime(["2021-03-02 10:00"]).tz_localize("America/New_York"))
+    n = 12
+    aligned = pd.DataFrame({
+        "article_id": np.arange(n),
+        "ts_close": [ts_close.iloc[0]] * n,
+        "ts_effective": [pd.Timestamp("2021-03-01 23:59:59", tz="America/New_York")] * n,
+        "segment": ["company_off"] * n,
+        "time_known": [0] * n,
+        # los 4 de mayor peso están al principio de la entrada (como AAPL/AMZN en el CSV de FNSPID)
+        "entity_weight": [0.9, 0.8, 0.7, 0.6] + [0.01] * 8,
+    })
+    idx, _, weight = build_article_index(aligned, ts_close, {"company_in": 2, "company_off": 4, "macro_in": 2, "macro_off": 4})
+    seg = 1  # company_off
+    assert sorted(idx[0, seg].tolist()) == [0, 1, 2, 3]
+    assert np.allclose(sorted(weight[0, seg].tolist()), [0.6, 0.7, 0.8, 0.9])
+
+    # Misma selección con la entrada barajada o invertida
+    for shuffled in (aligned.iloc[::-1], aligned.sample(frac=1.0, random_state=3)):
+        idx2, _, _ = build_article_index(shuffled.reset_index(drop=True), ts_close, {"company_in": 2, "company_off": 4, "macro_in": 2, "macro_off": 4})
+        assert sorted(idx2[0, seg].tolist()) == [0, 1, 2, 3]
+
+    # Con pesos iguales la selección tampoco depende del orden de entrada
+    flat = aligned.assign(entity_weight=1.0)
+    picks = [
+        sorted(build_article_index(df.reset_index(drop=True), ts_close, {"company_in": 2, "company_off": 4, "macro_in": 2, "macro_off": 4})[0][0, seg].tolist())
+        for df in (flat, flat.iloc[::-1], flat.sample(frac=1.0, random_state=7))
+    ]
+    assert picks[0] == picks[1] == picks[2]

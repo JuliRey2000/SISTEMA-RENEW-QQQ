@@ -90,9 +90,35 @@ def build_processed(
     bar_minutes: int = 30,
     provider: str = "alphavantage",
     source: str = "av_1m",
+    require_complete: bool = False,
 ) -> pd.DataFrame:
+    """Normaliza la caché mensual a la rejilla RTH y escribe el procesado.
+
+    Con `require_complete=True` (descargas de Alpha Vantage) falla si falta algún mes
+    del rango o si alguna sesión queda imputada por completo: `normalize_ohlcv` rellena
+    los huecos con velas planas de volumen 0, y una descarga interrumpida acabaría en
+    meses enteros de retornos exactamente cero sin ningún error.
+    """
     grid = build_rth_grid(start, end, bar_minutes)
+    if require_complete:
+        present = {f.stem for f in Path(raw_dir).glob("*.parquet")}
+        expected = [per.strftime("%Y-%m") for per in pd.period_range(start, end, freq="M")]
+        missing_months = [m for m in expected if m not in present]
+        if missing_months:
+            raise RuntimeError(
+                f"Faltan {len(missing_months)} meses en {raw_dir}: {missing_months[:12]}"
+                f"{' ...' if len(missing_months) > 12 else ''}. Completa la descarga o usa --allow-missing."
+            )
     processed, label = normalize_ohlcv(load_monthly_cache(raw_dir), grid, bar_label, bar_minutes)
+    if require_complete:
+        per_session = processed.groupby("session_date")["imputed"].agg(["sum", "size"])
+        empty_sessions = [str(d) for d in per_session.index[per_session["sum"] == per_session["size"]]]
+        if empty_sessions:
+            raise RuntimeError(
+                f"{len(empty_sessions)} sesiones sin ninguna vela real (imputadas por completo): "
+                f"{empty_sessions[:10]}{' ...' if len(empty_sessions) > 10 else ''}. "
+                "Revisa el crudo o usa --allow-missing si es un cierre extraordinario del mercado."
+            )
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_name(out_path.name + ".tmp")
@@ -109,6 +135,10 @@ def main(argv: list[str] | None = None) -> pd.DataFrame:
     parser.add_argument("--config", default="configs/default.yaml")
     parser.add_argument("--asset", default=None, help="Activo específico (nq, qqq) o por defecto symbol + test_symbol")
     parser.add_argument("--source", default=None, choices=["av_1m", "av_30m", "databento"], help="Fuente cruda de 30m")
+    parser.add_argument(
+        "--allow-missing", action="store_true",
+        help="No fallar si faltan meses o hay sesiones imputadas por completo en el crudo de Alpha Vantage",
+    )
     parser.add_argument("overrides", nargs="*")
     args = parser.parse_args(argv)
     cfg = load_config(args.config, args.overrides)
@@ -144,15 +174,28 @@ def main(argv: list[str] | None = None) -> pd.DataFrame:
             eff_provider = "databento"
 
         out_path = paths.processed_ohlcv_for(asset)
+        if asset == "qqq" and eff_provider == "databento" and provider == "alphavantage":
+            # Con Alpha Vantage como proveedor, el QQQ de Databento es solo la referencia de
+            # la validación 3: nunca debe pisar processed/qqq_30min.parquet.
+            out_path = paths.processed_ohlcv_databento
         if not raw_dir.exists() and asset != str(cfg.data.symbol).lower():
             log.warning("Directorio %s no encontrado para el activo secundario %s; se omite", raw_dir, asset)
             continue
 
-        # Respaldo de referencia de Databento antes de regenerar qqq_30min.parquet desde Alpha Vantage
-        if asset == "qqq" and eff_provider == "alphavantage" and out_path.exists() and not paths.processed_ohlcv_databento.exists():
-            os.replace(out_path, paths.processed_ohlcv_databento)
-            meta_old = out_path.with_suffix(".meta.json")
+        # Respaldo de referencia de Databento antes de regenerar qqq_30min.parquet desde Alpha
+        # Vantage. Solo si el archivo existente es de Databento según su .meta.json: sin esta
+        # comprobación, la segunda ejecución renombraba el parquet de AV como referencia y la
+        # validación 3 comparaba Alpha Vantage consigo mismo (correlación 1.0).
+        meta_old = out_path.with_suffix(".meta.json")
+        if (
+            asset == "qqq" and eff_provider == "alphavantage" and out_path.exists()
+            and not paths.processed_ohlcv_databento.exists() and raw_dir.exists()
+        ):
+            old_provider = ""
             if meta_old.exists():
+                old_provider = str(json.loads(meta_old.read_text(encoding="utf-8")).get("provider", "")).lower()
+            if old_provider == "databento":
+                os.replace(out_path, paths.processed_ohlcv_databento)
                 os.replace(meta_old, paths.processed_ohlcv_databento.with_suffix(".meta.json"))
 
         last_df = build_processed(
@@ -164,6 +207,7 @@ def main(argv: list[str] | None = None) -> pd.DataFrame:
             int(cfg.data.bar_minutes),
             provider=eff_provider,
             source=source,
+            require_complete=eff_provider == "alphavantage" and not args.allow_missing,
         )
     return last_df
 

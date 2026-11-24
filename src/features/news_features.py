@@ -25,6 +25,11 @@ NEWS_FEATURE_COLUMNS = [
     *(f"sent_ewm_{s}" for s in SEGMENTS),
 ]
 
+# Cobertura mínima de `probs` sobre los artículos alineados. El merge es `inner`: los
+# artículos sin fila en probs.parquet (por ejemplo si la sesión de embeddings se cortó y
+# el parquet quedó corto) desaparecerían de estas features, pero seguirían en `art_idx`
+# alimentando la rama de texto. Un descuadre así es casi imposible de diagnosticar, así
+# que se exige cobertura prácticamente total y se falla en caso contrario.
 MIN_PROBS_COVERAGE = 0.99
 _LEGACY_SEG_MAP = {"in": "company_in", "off": "company_off"}
 

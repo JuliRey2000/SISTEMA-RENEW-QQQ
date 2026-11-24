@@ -52,3 +52,33 @@ def test_feature_frame_and_fold_preparation_with_sample_start():
     min_ts = pd.Timestamp("2021-02-15", tz="America/New_York")
     assert (frame.grid["ts_close"].iloc[data_cut.train_pos] >= min_ts).all()
     assert data_cut.train_pos.min() > data.train_pos.min()
+
+
+def test_near_constant_columns_are_not_selected_and_scaled_features_are_clipped():
+    """Una columna con 3 filas no nulas tiene desviación ~0: escalada llegaba a |z| de cientos."""
+    from src.features.pipeline import low_support_columns
+
+    cfg = load_config("configs/smoke.yaml", overrides=["cv.lookback=20", "features.mrmr_k=4"])
+    bundle = make_synthetic_bundle(n_bars=1500, n_articles=200, start="2021-01-04", seed=0, d_emb=16)
+    frame = build_feature_frame(bundle, cfg, ffd_d=0.4)
+    test_start = first_index_at_or_after(frame.grid["ts_close"], "2021-05-03")
+    fold = purged_walk_forward(1500, test_start, n_folds=2, horizon=65, val_frac=0.1)[0]
+
+    # Columna casi constante y perfectamente "relevante": vale 1 en las 3 filas de mayor target
+    y1 = frame.targets["y1"].to_numpy(dtype=float)
+    train_rows = fold.train_idx[fold.train_idx >= 400]  # tras el calentamiento de FFD e indicadores
+    top = train_rows[np.argsort(np.nan_to_num(y1[train_rows], nan=-np.inf))[-3:]]
+    spike = np.zeros(1500)
+    spike[top] = 1.0
+    spike[fold.test_idx[5]] = 1.0
+    frame.features["spike"] = spike
+
+    data = prepare_fold(frame, fold, cfg)
+    assert "spike" in low_support_columns(frame.features.iloc[data.train_pos], 0.01)
+    assert "spike" not in data.feature_names
+    assert np.nanmax(np.abs(data.x_scaled)) <= 10.0
+
+    # Sin recorte, las pocas filas no nulas de esa columna quedan a decenas de sigmas
+    col = list(frame.features.columns).index("spike")
+    z_spike = (1.0 - data.feature_scaler.mean_[col]) / data.feature_scaler.scale_[col]
+    assert z_spike > 10.0

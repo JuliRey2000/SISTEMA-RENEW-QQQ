@@ -45,6 +45,36 @@ def build_feature_frame(bundle: DataBundle, cfg: Config, ffd_d: float | None = N
     return FeatureFrame(features=features, targets=targets, grid=grid, log_close=log_close)
 
 
+def low_support_columns(train_features: pd.DataFrame, min_support: float) -> list[str]:
+    """Columnas casi constantes en entrenamiento: menos de `min_support` de filas distintas de la moda.
+
+    Una columna con 5 filas no nulas de 14.000 tiene desviación ~0: al estandarizarla esas
+    pocas filas quedan a cientos de sigmas, y mRMR la premia porque su correlación con las
+    demás (redundancia) es casi nula. Se observó `known_frac_company_off` con |z| = 882 en
+    test. Estas columnas no se ofrecen a mRMR.
+    """
+    out: list[str] = []
+    n = len(train_features)
+    if n == 0 or min_support <= 0:
+        return out
+    for col in train_features.columns:
+        values = train_features[col].to_numpy(dtype=float)
+        values = values[~np.isnan(values)]
+        if len(values) == 0:
+            out.append(col)
+            continue
+        _, counts = np.unique(values, return_counts=True)
+        if 1.0 - counts.max() / n < min_support:
+            out.append(col)
+    return out
+
+
+def scale_and_clip(scaler: StandardScaler, features: np.ndarray, clip_z: float) -> np.ndarray:
+    """Estandariza con el escalador del pliegue y recorta a `[-clip_z, clip_z]` (NaN se conservan)."""
+    x = scaler.transform(features)
+    return np.clip(x, -clip_z, clip_z) if clip_z and clip_z > 0 else x
+
+
 @dataclass
 class FoldData:
     feature_names: list[str]
@@ -75,10 +105,16 @@ def prepare_fold(frame: FeatureFrame, fold: FoldSplit, cfg: Config) -> FoldData:
     if len(train_pos) == 0 or len(val_pos) == 0 or len(test_pos) == 0:
         raise ValueError(f"Pliegue {fold.fold} sin muestras válidas en alguno de los conjuntos")
 
+    # El escalador, el filtro de soporte y mRMR se ajustan solo con las filas de entrenamiento.
     scaler = StandardScaler().fit(frame.features.iloc[train_pos].to_numpy(dtype=float))
-    x_all = pd.DataFrame(scaler.transform(frame.features.to_numpy(dtype=float)), columns=all_cols)
+    clip_z = float(cfg.features.get("clip_z", 10.0))
+    x_all = pd.DataFrame(scale_and_clip(scaler, frame.features.to_numpy(dtype=float), clip_z), columns=all_cols)
     always = [c for c in cfg.features.always_include if c in all_cols]
-    selected = mrmr_select(x_all.iloc[train_pos], frame.targets.iloc[train_pos].to_numpy(dtype=float), cfg.features.mrmr_k, always)
+    sparse = set(low_support_columns(frame.features.iloc[train_pos], float(cfg.features.get("min_support", 0.01))))
+    candidates = [c for c in all_cols if c in always or c not in sparse]
+    selected = mrmr_select(
+        x_all.iloc[train_pos][candidates], frame.targets.iloc[train_pos].to_numpy(dtype=float), cfg.features.mrmr_k, always,
+    )
     target_scaler = TargetScaler.fit(frame.targets.iloc[train_pos].to_numpy(dtype=float))
     y_std = target_scaler.transform(frame.targets.to_numpy(dtype=float)).astype(np.float32)
     ret_all = all_cols.index("ret_1")
@@ -106,7 +142,13 @@ def prepare_test_asset_fold(
     cfg: Config,
     ffd_d: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Prepara las matrices `(x_test_scaled, y_test_std, test_pos)` sobre el activo de test."""
+    """Prepara las matrices `(x_test_scaled, y_test_std, test_pos)` sobre el activo de test.
+
+    Sin fuga: el escalador de features, el de targets y la lista de features son los del
+    pliegue (ajustados solo con el entrenamiento del activo de entrenamiento); el empalme
+    de precios se ancla en la última vela de entrenamiento (`fold.train_end - 1`), nunca
+    en una vela de test.
+    """
     price_cols = ["open", "high", "low", "close"]
     grid_full = frame_train.grid[["ts_close", "session_date", "bar_in_session", "bars_in_session"]].copy()
     nq_ohlcv = bundle.ohlcv.reset_index(drop=True)
@@ -162,7 +204,9 @@ def prepare_test_asset_fold(
 
     all_cols = list(test_frame.features.columns)
     x_all = pd.DataFrame(
-        fold_data.feature_scaler.transform(test_frame.features.to_numpy(dtype=float)),
+        scale_and_clip(
+            fold_data.feature_scaler, test_frame.features.to_numpy(dtype=float), float(cfg.features.get("clip_z", 10.0)),
+        ),
         columns=all_cols,
     )
     x_test_scaled = x_all[fold_data.feature_names].to_numpy(dtype=np.float32)

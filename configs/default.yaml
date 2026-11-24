@@ -45,7 +45,7 @@ news:
   k_macro_off: 16
   fnspid:
     start: "2014-12-01"
-    end: "2023-12-31"
+    end: "2023-12-10"          # desde el 2023-12-11 los sellos de FNSPID están adelantados (lookahead)
   av:
     start: "2022-03-01"
     end: "2025-12-31"
@@ -55,6 +55,7 @@ news:
   nyt:
     start: "2014-12-01"
     end: "2025-12-31"
+    intraday_time: false       # true = usar la hora de pub_date (contaminada: el titular es de la última versión)
     news_desks: [Business, BusinessDay, Business Day, Financial, Economy, DealBook, Technology, Washington, Politics]
     macro_keywords: [fed, federal reserve, interest rate, inflation, cpi, jobs report, payroll, unemployment, recession, gdp, treasury, yield, tariff, trade war, stimulus, debt ceiling, shutdown, stock market, wall street, nasdaq]
   universe_top_n: 20           # top-N por peso proxy en cada mes
@@ -76,6 +77,8 @@ features:
   ffd_pvalue: 0.05
   mrmr_k: 20
   always_include: [ret_1, tod_sin, tod_cos, dow_sin, dow_cos]
+  min_support: 0.01            # columnas con menos del 1 % de filas de train distintas de la moda no entran en mRMR
+  clip_z: 10.0                 # recorte de las features estandarizadas a [-clip_z, clip_z]
   news_halflife: 13
 
 cv:

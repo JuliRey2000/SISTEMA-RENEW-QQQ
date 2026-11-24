@@ -4,6 +4,11 @@ Uso:
   python -m src.train --config configs/colab.yaml            # datos reales en Drive
   python -m src.train --config configs/smoke.yaml            # sintético, CPU, < 1 minuto
   python -m src.train --config configs/colab.yaml gan.enabled=false   # ablación sin inyección
+
+Reanudación: `ffd.json`, `candle_mean_cls.npy`, `timegan.pt` y `model_best.pt` solo se
+reutilizan si su marcador `.done` guarda la misma huella sha256 que la ejecución actual
+(datos del pliegue, hiperparámetros, contenido de los embeddings y `CACHE_VERSION`). El
+marcador se borra antes de reentrenar: un artefacto a medio escribir nunca queda como válido.
 """
 from __future__ import annotations
 
@@ -44,6 +49,9 @@ from src.visualization import plots
 from src.visualization.mlflow_utils import log_dataframe, log_figure, log_json, log_params_safe
 
 log = logging.getLogger("train")
+# Se incluye en todas las huellas. Súbelo cuando cambie el código que produce los
+# artefactos cacheados (modelo, GAN, features) para invalidar lo entrenado con el anterior.
+CACHE_VERSION = 2
 
 
 def set_seed(seed: int) -> None:
@@ -73,6 +81,27 @@ def can_resume(artifact: Path, fp: str) -> bool:
     if not artifact.exists() or not marker.exists():
         return False
     return marker.read_text(encoding="utf-8").strip() == fp
+
+
+def clear_done(artifact: Path) -> None:
+    """Borra el marcador `.done` antes de regenerar `artifact`.
+
+    El entrenamiento sobrescribe el artefacto en cada época que mejora; si se interrumpe,
+    el marcador de una ejecución anterior (otra configuración) seguiría validándolo y la
+    siguiente ejecución reanudaría unos pesos que no le corresponden.
+    """
+    artifact.with_name(artifact.name + ".done").unlink(missing_ok=True)
+
+
+def emb_fingerprint(emb: np.ndarray, max_rows: int = 20_000) -> str:
+    """Huella del contenido de los embeddings (muestra uniforme de filas más la forma).
+
+    La forma sola no basta: regenerar los embeddings con otro texto, modelo o `max_tokens`
+    conserva `(n, d)` y antes se reutilizaban `candle_mean_cls.npy`, el GAN y el modelo.
+    """
+    n = int(emb.shape[0])
+    rows = np.unique(np.linspace(0, max(n - 1, 0), num=min(n, max_rows), dtype=np.int64)) if n else np.zeros(0, dtype=np.int64)
+    return fingerprint({"shape": list(emb.shape)}, np.asarray(emb[rows]))
 
 
 def mark_done(artifact: Path, fp: str) -> None:
@@ -146,7 +175,10 @@ def build_synthetic_bank(k: int, fold: FoldSplit, fold_data: FoldData, frame: Fe
         "eta_supervised", "eta_moment", "epochs_ae", "epochs_sup", "epochs_joint", "batch_size", "lr",
     )
     fp = fingerprint(
-        {"gan": {key: getattr(cfg.gan, key) for key in gan_keys}, "S": n_segments, "lookback": L, "horizon": H, "seed": cfg.train.seed + k},
+        {
+            "gan": {key: getattr(cfg.gan, key) for key in gan_keys}, "S": n_segments, "lookback": L, "horizon": H,
+            "seed": cfg.train.seed + k, "cache_version": CACHE_VERSION,
+        },
         X, C,
     )
 
@@ -166,6 +198,7 @@ def build_synthetic_bank(k: int, fold: FoldSplit, fold_data: FoldData, frame: Fe
         model.to(device)
         mlflow.set_tag("gan_resumed", "true")
     else:
+        clear_done(ckpt)
         train_timegan(model, X, C, GanConfig.from_config(cfg.gan), device=device, log_fn=_mlflow_metric, seed=cfg.train.seed + k)
         torch.save(model.state_dict(), ckpt)
         mark_done(ckpt, fp)
@@ -212,6 +245,7 @@ def run_fold(
     bundle: DataBundle | None = None,
     ffd_d: float | None = None,
     art_weight: np.ndarray | None = None,
+    emb_fp: str = "",
 ) -> dict:
     fold_dir = paths.fold_dir(k)
     fold_dir.mkdir(parents=True, exist_ok=True)
@@ -282,6 +316,8 @@ def run_fold(
         "news_k": k_by_seg,
         "features": fold_data.feature_names,
         "emb_shape": list(emb.shape),
+        "emb_fp": emb_fp,
+        "cache_version": CACHE_VERSION,
     }
     arrays = [
         fold_data.train_pos,
@@ -296,6 +332,9 @@ def run_fold(
         arrays += [bank.x_num, bank.y, bank.anchor_pos]
     fp = fingerprint(meta, *arrays)
 
+    # La inicialización depende solo de `train.seed + k`: sin esto variaba según se hubiera
+    # reanudado o no el GAN (que consume y vuelve a fijar el generador global).
+    set_seed(cfg.train.seed + k)
     model = build_model(cfg, n_vars=len(fold_data.feature_names), n_segments=n_segments).to(device)
     criterion = UncertaintyWeightedHuber(2, tuple(cfg.loss.base_weights), cfg.loss.delta, cfg.loss.lambda_syn).to(device)
     mlflow.log_param("n_parameters", count_parameters(model))
@@ -305,6 +344,7 @@ def run_fold(
         mlflow.set_tag("resumed", "true")
         log.info("Pliegue %d: checkpoint reanudado (época %d, val %.4f)", k, info["epoch"], info["val_score"])
     else:
+        clear_done(ckpt)
         train_one_fold(model, criterion, train_loader, val_loader, sampler, cfg.train, device, ckpt, _mlflow_metric, fold_data.target_scaler)
         mark_done(ckpt, fp)
 
@@ -382,6 +422,16 @@ def main(argv: list[str] | None = None) -> str:
         frame = build_feature_frame(bundle, cfg, ffd_d=ffd["d"])
 
         art_idx, art_known, art_weight = build_article_index(bundle.aligned, frame.grid["ts_close"], cfg.news)
+        emb_fp = emb_fingerprint(bundle.emb)
+        n_aligned = len(bundle.aligned)
+        if n_aligned:
+            n_indexed = int((art_idx >= 0).sum())
+            mlflow.log_metric("data/articles_aligned", float(n_aligned))
+            mlflow.log_metric("data/articles_in_text_index", float(n_indexed))
+            log.info(
+                "Rama de texto: %d de %d artículos alineados entran en el top-k por vela (%.1f %%)",
+                n_indexed, n_aligned, 100.0 * n_indexed / n_aligned,
+            )
         mean_cls_path = paths.features_dir / "candle_mean_cls.npy"
         if cfg.data.synthetic:
             mean_cls = compute_candle_mean_cls(art_idx, bundle.emb)
@@ -393,12 +443,15 @@ def main(argv: list[str] | None = None) -> str:
                     "text_mode": cfg.news.get("text_mode", "title"),
                     "switchover_date": cfg.news.get("switchover_date", "2024-01-01"),
                     "emb_shape": list(bundle.emb.shape),
+                    "emb_fp": emb_fp,
+                    "cache_version": CACHE_VERSION,
                 },
                 art_idx,
             )
             if _resumable("candle_mean_cls", mean_cls_path, mean_cls_fp):
                 mean_cls = np.load(mean_cls_path)
             else:
+                clear_done(mean_cls_path)
                 mean_cls = compute_candle_mean_cls(art_idx, bundle.emb)
                 mean_cls_path.parent.mkdir(parents=True, exist_ok=True)
                 np.save(mean_cls_path, mean_cls)
@@ -411,7 +464,7 @@ def main(argv: list[str] | None = None) -> str:
                     run_fold(
                         fold.fold, fold, frame, cfg, paths, art_idx, art_known,
                         bundle.emb, mean_cls, device, bundle=bundle, ffd_d=ffd["d"],
-                        art_weight=art_weight,
+                        art_weight=art_weight, emb_fp=emb_fp,
                     )
                 )
 

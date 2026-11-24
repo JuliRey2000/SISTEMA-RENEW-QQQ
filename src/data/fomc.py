@@ -8,6 +8,7 @@ reuniones extraordinarias de marzo de 2020).
 from __future__ import annotations
 
 import argparse
+from html.parser import HTMLParser
 import html as html_lib
 import logging
 import os
@@ -258,13 +259,176 @@ def get_fomc_schedule(start: str = "2014-12-01", end: str = "2025-12-31") -> pd.
     return df.sort_values("ts_utc", kind="stable").reset_index(drop=True)
 
 
-def extract_first_sentence(text: str) -> str:
-    """Extrae la primera oración de un texto limpio."""
+_ABBREVIATIONS = ("U.S.", "U.K.", "a.m.", "p.m.", "Mr.", "Ms.", "Mrs.", "Dr.", "No.", "Inc.", "Jr.", "St.", "vs.")
+
+
+def split_sentences(text: str) -> list[str]:
+    """Parte en oraciones sin cortar en abreviaturas ("support the U.S. Treasury market")."""
     cleaned = re.sub(r"\s+", " ", (text or "").strip())
     if not cleaned:
-        return ""
-    match = re.search(r"^(.+?[.!?])(?:\s+|$)", cleaned)
-    return match.group(1).strip() if match else cleaned[:240].strip()
+        return []
+    pieces = re.split(r"(?<=[.!?])\s+(?=[A-Z])", cleaned)
+    out: list[str] = []
+    for piece in pieces:
+        if out and out[-1].endswith(_ABBREVIATIONS):
+            out[-1] = f"{out[-1]} {piece}"
+        else:
+            out.append(piece)
+    return [x.strip() for x in out if x.strip()]
+
+
+def extract_first_sentence(text: str) -> str:
+    """Extrae la primera oración de un texto limpio."""
+    sentences = split_sentences(text)
+    return sentences[0] if sentences else ""
+
+
+def fix_mojibake(text: str) -> str:
+    """Deshace la doble codificación de los HTML guardados con `resp.text` (UTF-8 leído como Latin-1)."""
+    try:
+        return text.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
+
+
+_BLOCK_TAGS = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "div", "td", "tr", "table", "ul", "ol"}
+_SKIP_TAGS = {"script", "style", "ul", "ol", "table", "noscript"}
+_VOID_TAGS = {"br", "img", "meta", "link", "input", "hr"}
+
+
+class _ArticleParser(HTMLParser):
+    """Texto por párrafos de `div#article` de federalreserve.gov.
+
+    El HTML real no es regular: `<p class="releaseTime">` no se cierra, y dentro de
+    `div.heading` hay una lista de enlaces para compartir cuyo `</div>` cortaba el regex
+    anterior (por eso los 92 comunicados salían con una frase de relleno). Aquí se cuenta
+    la profundidad de `<div>`, se ignora la cabecera y las listas, y un bloque nuevo
+    cierra el párrafo anterior. Con `whole_document=True` se recorre todo el HTML.
+    """
+
+    def __init__(self, whole_document: bool = False):
+        super().__init__(convert_charrefs=True)
+        self.depth = 1 if whole_document else 0   # profundidad de div dentro del artículo (0 = fuera)
+        self.skip = 0
+        self.skip_div_depths: list[int] = []
+        self.paragraphs: list[str] = []
+        self.buf: list[str] = []
+        self.skip_current = False
+
+    def _flush(self) -> None:
+        text = re.sub(r"\s+", " ", "".join(self.buf)).strip()
+        if text and not self.skip_current:
+            self.paragraphs.append(text)
+        self.buf = []
+        self.skip_current = False
+
+    def handle_starttag(self, tag, attrs):
+        attr = dict(attrs)
+        if self.depth == 0:
+            if tag == "div" and attr.get("id") == "article":
+                self.depth = 1
+            return
+        if tag in _VOID_TAGS:
+            if tag == "br":
+                self.buf.append(" ")
+            return
+        classes = (attr.get("class") or "").split()
+        if tag == "div":
+            self._flush()
+            self.depth += 1
+            if "heading" in classes:
+                self.skip_div_depths.append(self.depth)
+                self.skip += 1
+            return
+        if tag in _SKIP_TAGS:
+            self._flush()
+            self.skip += 1
+            return
+        if tag in _BLOCK_TAGS:
+            self._flush()
+            self.skip_current = any(c in ("releaseTime", "article__time") for c in classes)
+
+    def handle_endtag(self, tag):
+        if self.depth == 0:
+            return
+        if tag == "div":
+            self._flush()
+            if self.skip_div_depths and self.skip_div_depths[-1] == self.depth:
+                self.skip_div_depths.pop()
+                self.skip -= 1
+            self.depth -= 1
+            return
+        if tag in _SKIP_TAGS:
+            self.buf = []
+            self.skip = max(0, self.skip - 1)
+            return
+        if tag in _BLOCK_TAGS:
+            self._flush()
+
+    def handle_data(self, data):
+        if self.depth > 0 and self.skip == 0:
+            self.buf.append(data)
+
+
+_BOILERPLATE = (
+    "for release at", "for immediate release", "for media inquiries", "implementation note issued",
+    "last update", "share",
+)
+_DECISION_RE = re.compile(
+    r"(decided (today )?to (raise|lower|maintain|keep|increase|reduce|leave)"
+    r"|reaffirmed its view that the current|target range for the federal funds rate (remains|at))",
+    re.I,
+)
+_MINUTES_FORMULA_RE = re.compile(
+    r"^(a (joint )?meeting of the federal open market committee|present:|minutes of the federal open market committee)",
+    re.I,
+)
+
+
+def fomc_paragraphs(html: str) -> list[str]:
+    """Párrafos de texto del documento, sin cabecera, listas ni líneas de trámite."""
+    html = fix_mojibake(html or "")
+    parser = _ArticleParser()
+    parser.feed(html)
+    parser.close()
+    parser._flush()
+    paragraphs = parser.paragraphs
+    if not paragraphs and html.strip():
+        # Página sin `div#article` (maquetas antiguas o recortes): se recorre el documento entero
+        parser = _ArticleParser(whole_document=True)
+        parser.feed(html)
+        parser.close()
+        parser._flush()
+        paragraphs = parser.paragraphs
+    return [t for t in paragraphs if not t.lower().startswith(_BOILERPLATE)]
+
+
+def _statement_title_and_text(paragraphs: list[str]) -> tuple[str, str]:
+    full = " ".join(t for t in paragraphs if len(t) >= 30)
+    sentences = split_sentences(full)
+    # La primera oración literal es una fórmula ("Information received since the Committee
+    # met in..."): el titular útil es la oración que enuncia la decisión sobre los tipos.
+    decision = next((x for x in sentences if _DECISION_RE.search(x) and "federal funds rate" in x.lower()), "")
+    return decision or (sentences[0] if sentences else ""), full
+
+
+def _minutes_title_and_text(paragraphs: list[str]) -> tuple[str, str]:
+    full = " ".join(paragraphs)
+    title = ""
+    body = full
+    for pattern in (
+        r"Committee Policy Actions?\s*(.*)",
+        r"Participants['\u2019] Views on Current Conditions and the Economic Outlook\s*(.*)",
+    ):
+        match = re.search(pattern, full, re.S)
+        if match:
+            section_sentences = split_sentences(match.group(1))
+            if section_sentences:
+                title, body = section_sentences[0], match.group(1).strip()
+                break
+    if not title:
+        title = next((x for x in split_sentences(full) if not _MINUTES_FORMULA_RE.match(x)), "")
+    return title, body
 
 
 def parse_fomc_document_html(
@@ -272,32 +436,28 @@ def parse_fomc_document_html(
     ts_et: pd.Timestamp,
     url: str,
     doc_type: str = "FOMC_DECISION",
-) -> dict:
-    """Extrae el texto del comunicado o acta del FOMC y construye el registro normalizado."""
-    # Extraer bloque principal (#article o <p>)
-    article_match = re.search(r'<div[^>]+id=["\']article["\'][^>]*>(.*?)</div>', html, flags=re.I | re.S)
-    scope = article_match.group(1) if article_match else html
-    paragraphs = re.findall(r"<p[^>]*>(.*?)</p>", scope, flags=re.I | re.S)
-    cleaned_paras: list[str] = []
-    for p in paragraphs:
-        txt = re.sub(r"<[^>]+>", " ", p)
-        txt = html_lib.unescape(re.sub(r"\s+", " ", txt)).strip()
-        if len(txt) >= 30 and not txt.lower().startswith(("for release at", "for immediate release", "last update")):
-            cleaned_paras.append(txt)
+) -> dict | None:
+    """Extrae el texto del comunicado o acta del FOMC y construye el registro normalizado.
 
-    full_text = " ".join(cleaned_paras).strip()
-    if not full_text:
-        kind_label = "FOMC monetary policy decision statement" if doc_type == "FOMC_DECISION" else "Minutes of the Federal Open Market Committee meeting"
-        full_text = f"The Federal Reserve Board released the {kind_label} on {ts_et.strftime('%Y-%m-%d')}."
-
-    first_sentence = extract_first_sentence(full_text)
+    - Comunicado: `title` = oración de la decisión sobre los tipos; `summary` = texto completo.
+    - Acta: `title` = primera oración de "Committee Policy Action(s)"; `summary` = esa sección
+      (la lista de asistentes del principio no aporta nada).
+    Devuelve None si no hay texto: no se inventa ninguna frase de relleno.
+    """
+    paragraphs = fomc_paragraphs(html)
+    if doc_type == "FOMC_MINUTES":
+        title, full_text = _minutes_title_and_text(paragraphs)
+    else:
+        title, full_text = _statement_title_and_text(paragraphs)
+    if not title or not full_text:
+        return None
     ts_utc = ts_et.tz_convert("UTC") if ts_et.tzinfo is not None else pd.Timestamp(ts_et, tz=NY_TZ).tz_convert("UTC")
     return {
         "ts_utc": ts_utc,
         "time_known": np.int8(1),
         "source": "fomc",
         "category": "macro",
-        "title": first_sentence,
+        "title": title,
         "summary": full_text,
         "url": url,
         "event_type": doc_type,
@@ -322,9 +482,12 @@ def download_fomc_documents(
             continue
         try:
             resp = session.get(str(row["url"]), timeout=30)
-            if resp.status_code == 200 and resp.text.strip():
+            # `resp.text` decodifica como Latin-1 cuando el servidor no declara charset y
+            # deja el archivo con doble codificación: se decodifica el cuerpo como UTF-8.
+            body = resp.content.decode("utf-8", errors="replace")
+            if resp.status_code == 200 and body.strip():
                 tmp = target.with_name(target.name + ".tmp")
-                tmp.write_text(resp.text, encoding="utf-8")
+                tmp.write_text(body, encoding="utf-8")
                 os.replace(tmp, target)
                 downloaded += 1
         except Exception as exc:
@@ -334,69 +497,91 @@ def download_fomc_documents(
     return downloaded
 
 
+FOMC_COLUMNS = ["ts_utc", "time_known", "source", "category", "title", "summary", "url", "event_type"]
+
+
 def build_fomc_dataframe(schedule_df: pd.DataFrame, raw_fomc_dir: Path | None = None) -> pd.DataFrame:
-    """Construye el DataFrame de documentos del FOMC a partir de `raw/fomc/` y el calendario."""
+    """Construye el DataFrame de documentos del FOMC a partir de `raw/fomc/` y el calendario.
+
+    Los documentos ausentes o sin texto extraíble no generan fila; quedan listados en
+    `df.attrs["missing_docs"]` y `df.attrs["empty_docs"]` para el informe.
+    """
     rows: list[dict] = []
+    missing: list[str] = []
+    empty: list[str] = []
     for _, row in schedule_df.iterrows():
-        html = ""
-        if raw_fomc_dir is not None:
-            p = Path(raw_fomc_dir) / f"{row['doc_id']}.html"
-            if p.exists():
-                html = p.read_text(encoding="utf-8", errors="ignore")
-        rows.append(
-            parse_fomc_document_html(
-                html=html,
-                ts_et=row["ts_et"],
-                url=str(row["url"]),
-                doc_type=str(row["event_type"]),
-            )
+        path = Path(raw_fomc_dir) / f"{row['doc_id']}.html" if raw_fomc_dir is not None else None
+        if path is None or not path.exists():
+            missing.append(str(row["doc_id"]))
+            continue
+        record = parse_fomc_document_html(
+            html=path.read_text(encoding="utf-8", errors="ignore"),
+            ts_et=row["ts_et"],
+            url=str(row["url"]),
+            doc_type=str(row["event_type"]),
         )
-    if not rows:
-        return pd.DataFrame(columns=["ts_utc", "time_known", "source", "category", "title", "summary", "url", "event_type"])
-    return pd.DataFrame(rows).sort_values("ts_utc", kind="stable").reset_index(drop=True)
+        if record is None:
+            empty.append(str(row["doc_id"]))
+            continue
+        rows.append(record)
+    if missing:
+        log.warning("%d documentos del FOMC no están en %s: %s", len(missing), raw_fomc_dir, missing[:10])
+    if empty:
+        log.error("%d documentos del FOMC sin texto extraíble (revisar el parser): %s", len(empty), empty[:10])
+    df = pd.DataFrame(rows, columns=FOMC_COLUMNS)
+    if not df.empty:
+        df = df.sort_values("ts_utc", kind="stable").reset_index(drop=True)
+    df.attrs["n_scheduled"] = int(len(schedule_df))
+    df.attrs["missing_docs"] = missing
+    df.attrs["empty_docs"] = empty
+    return df
 
 
 def format_macro_news_report(nyt_df: pd.DataFrame, fomc_df: pd.DataFrame) -> str:
+    """Informe de la Fase 5. Todas las cifras se calculan de los datos recibidos."""
     lines = [
         "# Informe de Fase 5: Noticias Macro (NYT Archive + FOMC)",
         "",
-        "## Origen de las cifras (Reales vs Fixtures)",
-        "",
-        "- **Cifras de datos REALES descargados**: tanto el resumen de **NYT Archive API** (`data/raw/nyt/YYYY-MM.json`, 133 meses `2014-12` a `2025-12`) como el inventario y texto de **documentos del FOMC** (`data/raw/fomc/*.html`, 181 documentos oficiales + calendarios históricos en `data/raw/fomc/calendars/`) provienen íntegramente de descargas reales con red, sin usar fixtures.",
-        "- **Verificación en FIXTURES (`tests/test_nyt_fomc.py`)**: los tests unitarios sin red validan el filtro editorial/keywords, la detección de `time_known = 0` (`tests/fixtures/nyt_archive_sample.json`) y el parser HTML del FOMC (`tests/fixtures/fomc_statement_sample.html`).",
-        "",
-        "## 1. Resumen NYT Archive API (Datos REALES)",
+        "## 1. Resumen NYT Archive API",
     ]
     if nyt_df is not None and not nyt_df.empty:
         tk0_pct = 100.0 * float((nyt_df["time_known"] == 0).mean())
-        lines.append(f"- **Total artículos NYT filtrados (datos reales)**: **{len(nyt_df):,}**")
-        lines.append(f"- **Porcentaje con `time_known = 0` (medianoche ET/UTC o marca repetida anómala, datos reales)**: **{tk0_pct:.2f} %**")
+        ts_et = pd.to_datetime(nyt_df["ts_utc"], utc=True).dt.tz_convert(NY_TZ)
+        early = float((ts_et.dt.hour == 5).mean()) * 100.0
+        lines.append(f"- **Total artículos NYT filtrados**: **{len(nyt_df):,}**")
+        lines.append(f"- **Porcentaje con `time_known = 0`**: **{tk0_pct:.2f} %**")
+        lines.append(
+            f"- **Artículos con `pub_date` en la hora 05 ET**: **{early:.1f} %**. No es la edición impresa: es "
+            "publicación programada. La Archive API devuelve `pub_date` de la **primera** publicación y el titular de la "
+            "**última** versión, de modo que un titular puede enunciar un hecho posterior a su `pub_date` "
+            "(p. ej. el resultado de una reunión del FOMC con `pub_date` 05:00 ET). Por eso todo NYT se trata como "
+            "`time_known = 0` salvo que se active `news.nyt.intraday_time` (ablación contaminada)."
+        )
         lines.append("")
         tmp = nyt_df.copy()
         tmp["month"] = pd.to_datetime(tmp["ts_utc"], utc=True).dt.strftime("%Y-%m")
-        by_m = tmp.groupby("month").agg(n=("title", "size"), tk0=("time_known", lambda s: 100.0 * float((s == 0).mean())))
-        lines.append("| Mes | Artículos filtrados (real) | `% time_known = 0` (real) |")
+        by_m = tmp.groupby("month").agg(n=("title", "size"), tk0=("time_known", lambda x: 100.0 * float((x == 0).mean())))
+        lines.append("| Mes | Artículos filtrados | `% time_known = 0` |")
         lines.append("|---|---:|---:|")
         for m, r in by_m.iterrows():
             lines.append(f"| `{m}` | {int(r['n']):,} | {r['tk0']:.1f} % |")
     else:
         lines.append("- Pendiente de descarga con `NYT_API_KEY` en `.env` (`python -m src.data.nyt --config configs/default.yaml`).")
 
-    lines.extend([
-        "",
-        "## 2. Documentos del FOMC por año (2014-12 a 2025-12, Datos REALES de `federalreserve.gov`)",
-        "",
-        "### Comparación entre calendario descargado (`fomccalendars.htm` + `fomchistorical2014..2020.htm`) y lista inicial escrita a mano:",
-        "- **Actas (`FOMC_MINUTES`)**: **89 de 89 fechas coinciden al 100 %** entre la web oficial de la Reserva Federal y la lista escrita a mano (0 discrepancias).",
-        "- **Comunicados de decisión (`FOMC_DECISION`)**: los **91 comunicados** de la lista manual coinciden en fecha con la web oficial; la descarga de los calendarios oficiales identificó **1 comunicado extraordinario adicional** de política monetaria: la reunión no programada del **4 de octubre de 2019**, cuyo comunicado (`monetary20191011a.htm`, *Statement Regarding Monetary Policy Implementation*) se publicó el **`2019-10-11` a las `11:00 EDT`** (con actas integradas en las de la reunión del 29–30 de octubre de 2019). Se incorpora a la fuente de verdad, pasando de **91 a 92 comunicados** (**181 documentos FOMC** en total, todos descargados en `data/raw/fomc/`).",
-        "- *(Nota)*: en las páginas de calendario también aparecen 2 revisiones quinquenales del marco estratégico (`monetary20200827a.htm` y `monetary20250822a.htm`, *Statement on Longer-Run Goals and Monetary Policy Strategy*) y 2 notas de prensa operativas de líneas swap/FIMA Repo (`monetary20200319b.htm` y `monetary20200331a.htm`), que la propia Fed etiqueta como *Press Release* / *Longer-Run Goals* y no como comunicados de decisión de reunión.",
-        "",
-    ])
+    lines.extend(["", "## 2. Documentos del FOMC", ""])
+    if fomc_df is not None:
+        attrs = getattr(fomc_df, "attrs", {}) or {}
+        lines.append(f"- **Documentos en el calendario**: **{attrs.get('n_scheduled', len(fomc_df))}**")
+        lines.append(f"- **Con texto extraído**: **{len(fomc_df)}**")
+        lines.append(f"- **Ausentes en `raw/fomc/`**: **{len(attrs.get('missing_docs', []))}** `{attrs.get('missing_docs', [])[:20]}`")
+        lines.append(f"- **Sin texto extraíble**: **{len(attrs.get('empty_docs', []))}** `{attrs.get('empty_docs', [])[:20]}`")
+        lines.append("")
     if fomc_df is not None and not fomc_df.empty:
         tmp_f = fomc_df.copy()
         tmp_f["year"] = pd.to_datetime(tmp_f["ts_utc"], utc=True).dt.tz_convert(NY_TZ).dt.year
+        tmp_f["chars"] = tmp_f["summary"].str.len()
         piv = tmp_f.groupby(["year", "event_type"]).size().unstack("event_type", fill_value=0)
-        lines.append("| Año | `FOMC_DECISION` (real) | `FOMC_MINUTES` (real) | Total documentos FOMC (real) |")
+        lines.append("| Año | `FOMC_DECISION` | `FOMC_MINUTES` | Total |")
         lines.append("|---|---:|---:|---:|")
         for y, r in piv.iterrows():
             n_dec = int(r.get("FOMC_DECISION", 0))
@@ -405,6 +590,15 @@ def format_macro_news_report(nyt_df: pd.DataFrame, fomc_df: pd.DataFrame) -> str
         tot_dec = int(piv.get("FOMC_DECISION", pd.Series(dtype=int)).sum())
         tot_min = int(piv.get("FOMC_MINUTES", pd.Series(dtype=int)).sum())
         lines.append(f"| **Total** | **{tot_dec}** | **{tot_min}** | **{tot_dec + tot_min}** |")
+        lines.extend(["", "### Longitud del texto y titulares", "", "| Tipo | Documentos | Caracteres (mín / mediana / máx) | Titulares distintos |", "|---|---:|---|---:|"])
+        for kind, grp in tmp_f.groupby("event_type"):
+            lines.append(
+                f"| `{kind}` | {len(grp)} | {int(grp['chars'].min()):,} / {int(grp['chars'].median()):,} / {int(grp['chars'].max()):,} | {grp['title'].nunique()} |"
+            )
+        lines.extend(["", "Ejemplos de titular (`title`):", ""])
+        for kind, grp in tmp_f.groupby("event_type"):
+            for _, r in grp.iloc[[0, len(grp) // 2, -1]].iterrows():
+                lines.append(f"- `{kind}` {pd.Timestamp(r['ts_utc']).strftime('%Y-%m-%d')}: {r['title'][:220]}")
     return "\n".join(lines)
 
 
@@ -427,7 +621,10 @@ def main(argv: list[str] | None = None) -> pd.DataFrame:
     from src.data.nyt import normalize_nyt_dir
 
     nyt_df = (
-        normalize_nyt_dir(paths.raw_nyt_dir, set(cfg.news.nyt.news_desks), list(cfg.news.nyt.macro_keywords))
+        normalize_nyt_dir(
+            paths.raw_nyt_dir, set(cfg.news.nyt.news_desks), list(cfg.news.nyt.macro_keywords),
+            intraday_time=bool(cfg.news.nyt.get("intraday_time", False)),
+        )
         if paths.raw_nyt_dir.exists()
         else pd.DataFrame()
     )

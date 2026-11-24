@@ -120,7 +120,14 @@ def make_synthetic_bundle(n_bars: int, n_articles: int, start: str, seed: int = 
 
 
 def resolve_emb_path(emb_cls: Path, local_cache: str | Path | None) -> Path:
-    """Ruta del memmap de embeddings a mapear, copiándolo antes a disco local si procede."""
+    """Ruta del memmap de embeddings a mapear, copiándolo antes a disco local si procede.
+
+    Cada muestra indexa cientos de filas de 768 fp16 al azar; con `data.root` en Drive el
+    memmap se leería por FUSE en cada acceso, lo que domina el tiempo de una época. Cuando
+    `data.emb_local_cache` está definido, el archivo se copia una vez al disco local de la
+    sesión y se mapea la copia. Una copia previa del mismo tamaño en bytes y no más antigua
+    que el original se reutiliza.
+    """
     emb_cls = Path(emb_cls)
     if not local_cache:
         return emb_cls
@@ -128,7 +135,10 @@ def resolve_emb_path(emb_cls: Path, local_cache: str | Path | None) -> Path:
     cache_dir.mkdir(parents=True, exist_ok=True)
     local = cache_dir / emb_cls.name
     size_mb = emb_cls.stat().st_size / 1e6
-    if local.exists() and local.stat().st_size == emb_cls.stat().st_size:
+    # `copy2` conserva la fecha de modificación: si el original se regeneró después (mismo
+    # tamaño, otro contenido) su fecha es posterior y la copia se rehace.
+    fresh = local.exists() and local.stat().st_mtime >= emb_cls.stat().st_mtime
+    if fresh and local.stat().st_size == emb_cls.stat().st_size:
         log.info("Embeddings ya en la caché local %s (%.1f MB); se mapea la copia existente", local, size_mb)
         return local
     log.info("Copiando embeddings a la caché local %s (%.1f MB); se mapeará la copia", local, size_mb)

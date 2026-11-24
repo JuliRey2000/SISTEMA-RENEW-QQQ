@@ -64,6 +64,12 @@ def build_article_index(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Para cada vela y segmento (S=4), los K_s artículos más recientes.
 
+    Los empates de instante son la norma, no la excepción: todos los artículos solo-fecha
+    de un día comparten `ts_effective`. Se desempata por `entity_weight` (sobreviven los de
+    mayor peso) y después por un hash determinista de `article_id`. Antes decidía el orden
+    de entrada, que hereda el orden casi alfabético del CSV de FNSPID: AAPL y AMZN
+    conservaban el 3-4 % de sus artículos y REGN el 90 %.
+
     Devuelve `(art_idx, art_known, art_weight)` de forma `(N, S, k_max)`:
     - `art_idx`: `int64`, `-1` en posiciones de relleno.
     - `art_known`: `float32`, `0.0` en relleno.
@@ -81,7 +87,9 @@ def build_article_index(
 
     lookup = pd.Series(np.arange(n), index=_to_ns(grid_ts_close))
     sort_col = "ts_effective" if "ts_effective" in aligned.columns else "ts_utc"
-    df = aligned.sort_values(sort_col, kind="stable")
+    tiebreak = (aligned["article_id"].to_numpy(dtype=np.uint64) * np.uint64(2654435761)) % np.uint64(2**32)
+    sort_keys = [sort_col, "entity_weight", "_tiebreak"] if "entity_weight" in aligned.columns else [sort_col, "_tiebreak"]
+    df = aligned.assign(_tiebreak=tiebreak).sort_values(sort_keys, kind="stable")
     bar_pos = lookup.reindex(_to_ns(df["ts_close"])).to_numpy()
     df = df.assign(bar_pos=bar_pos).dropna(subset=["bar_pos"])
     if df.empty:

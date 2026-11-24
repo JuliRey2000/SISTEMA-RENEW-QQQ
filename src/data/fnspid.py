@@ -37,13 +37,44 @@ def load_universe_tickers(universe_path: Path) -> frozenset[str]:
     return frozenset(t for c in CANDIDATE_ENTITIES for t in c.tickers)
 
 
+# Último día fiable del CSV. Desde el 2023-12-11 los sellos están adelantados entre 1 y 31
+# días respecto de la publicación real (titulares "Pre-Market Most Active for Jan 16, 2024"
+# con sello 2023-12-16): usarlos sería mirar al futuro en el año de test 2023.
+FNSPID_LAST_RELIABLE_DATE = "2023-12-10"
+
+
 def parse_fnspid_dates(raw: pd.Series) -> tuple[pd.Series, pd.Series]:
-    """Acepta 'YYYY-MM-DD HH:MM:SS UTC' y 'YYYY-MM-DD'. Medianoche exacta => hora desconocida."""
+    """Acepta 'YYYY-MM-DD HH:MM:SS UTC' y 'YYYY-MM-DD'. Devuelve solo la fecha: `time_known = 0`.
+
+    El 99,7 % de FNSPID trae medianoche (solo fecha). En el resto la hora no es fiable:
+    los sellos de Benzinga equivalen a la hora de Nueva York menos el desfase, no a UTC,
+    y sitúan el artículo 8-10 h antes de su publicación real. Por eso toda la fuente se
+    trata como "solo fecha" (00:00 UTC del día del sello) y la regla D7 la lleva al final
+    de ese día en Nueva York.
+    """
     cleaned = raw.astype(str).str.strip().str.replace(r"\s*UTC$", "", regex=True)
-    ts = pd.to_datetime(cleaned, utc=True, errors="coerce", format="mixed")
-    midnight = (ts.dt.hour == 0) & (ts.dt.minute == 0) & (ts.dt.second == 0)
-    time_known = (ts.notna() & ~midnight).astype("int8")
+    ts = pd.to_datetime(cleaned, utc=True, errors="coerce", format="mixed").dt.normalize()
+    time_known = pd.Series(0, index=raw.index, dtype="int8")
     return ts, time_known
+
+
+def sanitize_fnspid(news: pd.DataFrame, end: str = FNSPID_LAST_RELIABLE_DATE) -> pd.DataFrame:
+    """Aplica a un `news_ndx.parquet` ya construido las reglas de fecha de `parse_fnspid_dates`.
+
+    Idempotente. Permite corregir el corpus sin repetir la pasada sobre el CSV de 22 GB:
+    quita la hora (no fiable) y descarta los artículos posteriores a `end`.
+    """
+    if news is None or news.empty:
+        return news
+    out = news.copy()
+    out["ts_utc"] = pd.to_datetime(out["ts_utc"], utc=True).dt.normalize()
+    out["time_known"] = np.int8(0)
+    end_utc = min(pd.Timestamp(end, tz="UTC"), pd.Timestamp(FNSPID_LAST_RELIABLE_DATE, tz="UTC"))
+    n_before = len(out)
+    out = out[out["ts_utc"] <= end_utc].reset_index(drop=True)
+    if len(out) < n_before:
+        log.info("FNSPID: descartados %d artículos con sello posterior a %s", n_before - len(out), end_utc.date())
+    return out
 
 
 def _text_column(df: pd.DataFrame, name: str) -> pd.Series:
@@ -94,6 +125,7 @@ def build_news_parquet(
 ) -> pd.DataFrame:
     del max_chars  # reservado para Fase 7 donde se construye `text`
     start_utc = pd.Timestamp(start, tz="UTC")
+    end = min(str(end), FNSPID_LAST_RELIABLE_DATE)
     end_utc = pd.Timestamp(end, tz="UTC") + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
     seen: set[str] = set()
     symbols_by_key: dict[str, set[str]] = defaultdict(set)
@@ -228,13 +260,22 @@ def main(argv: list[str] | None = None) -> pd.DataFrame:
     parser = argparse.ArgumentParser(description="Filtra FNSPID a tickers de U y escribe news_ndx.parquet + fnspid_audit.md")
     parser.add_argument("--config", default="configs/default.yaml")
     parser.add_argument("--csv", default=None, help="Ruta a un CSV ya descargado; si falta se descarga de HF")
-    parser.add_argument("--dest", default="/content/fnspid", help="Directorio efímero para la descarga")
+    parser.add_argument("--dest", default=None, help="Directorio de descarga; por defecto <data.root>/raw/fnspid")
     parser.add_argument("overrides", nargs="*")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
     cfg = load_config(args.config, args.overrides)
     paths = data_paths(cfg)
-    csv_path = Path(args.csv) if args.csv else download_fnspid(cfg.news.hf_repo, cfg.news.hf_file, Path(args.dest))
+    if args.csv:
+        csv_path = Path(args.csv)
+    else:
+        dest = Path(args.dest) if args.dest else paths.root / "raw" / "fnspid"
+        csv_path = dest / str(cfg.news.hf_file)
+        if csv_path.exists():
+            # El CSV pesa 22 GB: si ya está en disco no se vuelve a pedir a Hugging Face
+            log.info("Usando el CSV de FNSPID ya descargado: %s", csv_path)
+        else:
+            csv_path = download_fnspid(cfg.news.hf_repo, cfg.news.hf_file, dest)
     u_tickers = load_universe_tickers(paths.news_universe)
     fn_start = str(cfg.news.fnspid.start) if "fnspid" in cfg.news else str(cfg.data.start)
     fn_end = str(cfg.news.fnspid.end) if "fnspid" in cfg.news else str(cfg.data.end)

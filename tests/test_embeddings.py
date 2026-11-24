@@ -121,3 +121,22 @@ def test_load_real_bundle_sin_cache_mapea_desde_la_raiz(tmp_path):
     bundle = load_real_bundle(DataPaths(root=root))
     assert Path(bundle.emb.filename) == root / "embeddings" / "cls_fp16.npy"
     del bundle
+
+
+def test_embed_news_refuses_stale_embeddings_with_same_number_of_articles(tmp_path):
+    """Mismo `n`, textos distintos: antes devolvía los embeddings antiguos sin llamar al encoder."""
+    news = pd.DataFrame({"article_id": np.arange(6), "text": [f"t{i}" for i in range(6)]})
+    embed_news(news, tmp_path, FakeEncoder(), batch_size=2, block_size=3)
+    first = np.array(load_embeddings(tmp_path / "cls_fp16.npy"))
+
+    # Mismo corpus: reanuda sin recalcular ni fallar
+    embed_news(news, tmp_path, FakeEncoder(), batch_size=2, block_size=3)
+
+    changed = news.assign(text=[f"otro texto {i}" for i in range(6)])
+    with pytest.raises(ValueError, match="no corresponden al corpus actual"):
+        embed_news(changed, tmp_path, FakeEncoder(), batch_size=2, block_size=3)
+    assert np.array_equal(np.array(load_embeddings(tmp_path / "cls_fp16.npy")), first)
+
+    embed_news(changed, tmp_path, FakeEncoder(), batch_size=2, block_size=3, force=True)
+    probs = pd.read_parquet(tmp_path / "probs.parquet")
+    assert probs["article_id"].tolist() == list(range(6))

@@ -11,6 +11,8 @@ import io
 import json
 import logging
 import os
+import re
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,7 +22,7 @@ import numpy as np
 import pandas as pd
 import requests
 
-from src.config import data_paths, load_config
+from src.config import data_paths, load_config, load_secret
 from src.data.calendar import NY_TZ, build_rth_grid
 
 log = logging.getLogger(__name__)
@@ -33,12 +35,33 @@ DAILY_ADJUSTED_COLUMNS = [
 FetchFn = Callable[[str, str], str]  # (symbol, "YYYY-MM") -> texto de la respuesta
 
 
+# Claves del JSON donde Alpha Vantage pone sus avisos. Solo se analiza ese texto:
+# un `feed` de NEWS_SENTIMENT trae titulares con "Premium plan", "per second" o
+# "215 Calls" que no son mensajes de la API.
+MESSAGE_KEYS = ("Note", "Information", "Error Message")
+_RATE_MARKERS = (
+    "requests per day", "per second", "per minute", "rate limit", "call frequency", "spreading out",
+)
+_PREMIUM_MARKERS = ("premium endpoint", "premium function")
+RETRYABLE_KINDS = ("rate_limit", "unknown_info")
+_APIKEY_RE = re.compile(r"(?i)(apikey|api[-_]key)=[^&\s'\"]+")
+
+
+class AlphaVantageError(RuntimeError):
+    """Respuesta de Alpha Vantage que no trae datos; `kind` es el de `classify_response`."""
+
+    def __init__(self, message: str, kind: str):
+        super().__init__(message)
+        self.kind = kind
+
+
 @dataclass
 class DownloadReport:
     completed: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     pending: list[str] = field(default_factory=list)
     stop_reason: str | None = None
+    stop_detail: str | None = None
 
 
 def _atomic_to_parquet(df: pd.DataFrame, path: Path) -> None:
@@ -49,8 +72,38 @@ def _atomic_to_parquet(df: pd.DataFrame, path: Path) -> None:
     os.replace(tmp, path)
 
 
+def redact_secret(text: object, secret: str | None = None) -> str:
+    """Quita la API key de un texto antes de registrarlo o escribirlo en un informe."""
+    out = _APIKEY_RE.sub(r"\1=***", str(text))
+    if secret:
+        out = out.replace(secret, "***")
+    return out
+
+
+def response_message(text: str) -> str:
+    """Texto de los avisos (`Note`, `Information`, `Error Message`) de una respuesta JSON."""
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return str(text)[:300]
+    if not isinstance(payload, dict):
+        return str(text)[:300]
+    return " ".join(str(payload[k]) for k in MESSAGE_KEYS if k in payload)
+
+
 def classify_response(text: str) -> str:
-    """Distingue CSV válido de los mensajes JSON informativos o de límite de la API."""
+    """Clasifica una respuesta de la API sin mirar nunca el contenido de los datos.
+
+    - `csv`: serie de precios. `json_ok`: JSON con `feed` (NEWS_SENTIMENT), aunque esté vacío.
+    - `error`: clave `Error Message` (símbolo o parámetros inválidos, key incorrecta).
+    - `rate_limit`: límite por minuto, por segundo o diario (reintentable con espera).
+    - `premium_endpoint`: la key no tiene acceso a ese endpoint.
+    - `invalid_inputs`: `Information` de entradas inválidas (NEWS_SENTIMENT la devuelve para
+      tickers que no reconoce).
+    - `unknown_info`: `Information` sin frase conocida; quien llama lo reintenta y, si
+      persiste, se detiene sin guardar nada.
+    - `other`: cualquier otra cosa (HTML, JSON sin claves conocidas).
+    """
     stripped = text.lstrip()
     if stripped.startswith("timestamp,"):
         return "csv"
@@ -60,17 +113,21 @@ def classify_response(text: str) -> str:
         return "other"
     if not isinstance(payload, dict):
         return "other"
-    message = " ".join(str(v) for v in payload.values()).lower()
-    if any(k in message for k in ("premium endpoint", "premium function", "premium plan", "premium membership")):
-        return "premium_endpoint"
-    if "Note" in payload or any(
-        k in message
-        for k in (
-            "requests per day", "per second", "per minute", "rate limit",
-            "call frequency", "75 calls", "25 requests", "5 calls", "spreading out",
-        )
-    ):
+    if isinstance(payload.get("feed"), list):
+        return "json_ok"
+    if "Error Message" in payload:
+        return "error"
+    message = " ".join(str(payload[k]) for k in MESSAGE_KEYS if k in payload).lower()
+    # Los avisos de límite mencionan "premium plans" como reclamo comercial: se
+    # comprueban antes que los de endpoint premium para que se reintenten.
+    if "Note" in payload or any(k in message for k in _RATE_MARKERS):
         return "rate_limit"
+    if any(k in message for k in _PREMIUM_MARKERS):
+        return "premium_endpoint"
+    if "invalid inputs" in message:
+        return "invalid_inputs"
+    if "Information" in payload:
+        return "unknown_info"
     return "other"
 
 
@@ -103,6 +160,39 @@ def month_range(start: str, end: str) -> list[str]:
     return [p.strftime("%Y-%m") for p in pd.period_range(start, end, freq="M")]
 
 
+def http_get_text(
+    session: requests.Session,
+    params: dict[str, str],
+    timeout: int = 60,
+    max_retries: int = 4,
+    retry_backoff_s: float = 5.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> str:
+    """GET a la API con reintento ante fallos de red o HTTP 4xx/5xx.
+
+    `requests` incluye la URL completa (con `apikey=`) en sus excepciones; aquí se
+    relanza un RuntimeError con la key enmascarada y sin la excepción original encadenada.
+    """
+    secret = str(params.get("apikey", "")) or None
+    last_error = ""
+    for attempt in range(max_retries + 1):
+        try:
+            response = session.get(BASE_URL, params=params, timeout=timeout)
+            response.raise_for_status()
+            return response.text
+        except requests.RequestException as exc:
+            last_error = redact_secret(exc, secret)
+            if attempt == max_retries:
+                break
+            wait = retry_backoff_s * (2 ** attempt)
+            log.warning(
+                "Fallo de red con Alpha Vantage (%s); reintento %d/%d tras %.0f s",
+                last_error, attempt + 1, max_retries, wait,
+            )
+            sleep_fn(wait)
+    raise RuntimeError(f"Alpha Vantage no respondió tras {max_retries + 1} intentos: {last_error}") from None
+
+
 def make_http_fetch(
     api_key: str,
     interval: str = "30min",
@@ -125,9 +215,7 @@ def make_http_fetch(
             params["month"] = month
             params["extended_hours"] = "false"
             params["adjusted"] = "true" if adjusted else "false"
-        response = session.get(BASE_URL, params=params, timeout=timeout)
-        response.raise_for_status()
-        return response.text
+        return http_get_text(session, params, timeout=timeout)
 
     return fetch
 
@@ -143,11 +231,25 @@ def download_range(
     max_retries: int = 3,
     retry_backoff_s: float = 15.0,
 ) -> DownloadReport:
-    """Descarga y cachea cada mes que falte con reintento ante rate_limit."""
+    """Descarga y cachea cada mes que falte con reintento ante rate_limit.
+
+    Un mes solo se cachea si el CSV trae filas y todas pertenecen al mes pedido: un
+    parquet cacheado no se vuelve a pedir nunca, así que un mes equivocado o vacío
+    quedaría guardado para siempre. Ante cualquier otra respuesta se detiene sin
+    escribir y deja el motivo en `stop_reason` y el texto de la API en `stop_detail`.
+    """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     report = DownloadReport()
     months = month_range(start, end)
+
+    def _stop(i: int, reason: str, detail: str) -> DownloadReport:
+        report.stop_reason = reason
+        report.stop_detail = redact_secret(detail)[:300]
+        report.pending = [m for m in months[i:] if not (out_dir / f"{m}.parquet").exists()]
+        log.error("Descarga de %s detenida en %s por %s: %s", symbol, months[i], reason, report.stop_detail)
+        return report
+
     for i, month in enumerate(months):
         target = out_dir / f"{month}.parquet"
         if target.exists():
@@ -156,7 +258,7 @@ def download_range(
         text = fetch(symbol, month)
         kind = classify_response(text)
         attempt = 0
-        while kind == "rate_limit" and attempt < max_retries:
+        while kind in RETRYABLE_KINDS and attempt < max_retries:
             wait = retry_backoff_s * (2 ** attempt)
             log.warning("Rate limit en %s %s; reintento %d/%d tras %.1f s", symbol, month, attempt + 1, max_retries, wait)
             sleep_fn(wait)
@@ -164,10 +266,15 @@ def download_range(
             kind = classify_response(text)
             attempt += 1
         if kind != "csv":
-            report.stop_reason = kind
-            report.pending = [m for m in months[i:] if not (out_dir / f"{m}.parquet").exists()]
-            return report
-        _atomic_to_parquet(parse_csv(text), target)
+            return _stop(i, kind, response_message(text))
+        try:
+            df = parse_csv(text)
+        except ValueError as exc:
+            return _stop(i, "empty_csv", str(exc))
+        got_months = sorted(set(df["timestamp"].dt.strftime("%Y-%m")))
+        if got_months != [month]:
+            return _stop(i, "wrong_month", f"se pidió {month} y el CSV trae {got_months[:3]}")
+        _atomic_to_parquet(df, target)
         report.completed.append(month)
         if sleep_s > 0 and i < len(months) - 1:
             sleep_fn(sleep_s)
@@ -183,29 +290,40 @@ def download_daily(
     retry_backoff_s: float = 15.0,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Path:
-    """Descarga la serie diaria completa (`TIME_SERIES_DAILY_ADJUSTED` o `TIME_SERIES_DAILY`) en `full.parquet`."""
+    """Descarga la serie diaria completa (`TIME_SERIES_DAILY_ADJUSTED` o `TIME_SERIES_DAILY`) en `full.parquet`.
+
+    Lanza `AlphaVantageError` (con `kind`) si la respuesta no es un CSV con filas.
+    """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / "full.parquet"
     if target.exists():
         return target
-    try:
-        text = fetch(symbol)
-    except TypeError:
-        text = fetch(symbol, "")
+
+    def _call() -> str:
+        try:
+            return fetch(symbol)
+        except TypeError:
+            return fetch(symbol, "")
+
+    text = _call()
     kind = classify_response(text)
     attempt = 0
-    while kind == "rate_limit" and attempt < max_retries:
+    while kind in RETRYABLE_KINDS and attempt < max_retries:
         sleep_fn(retry_backoff_s * (2 ** attempt))
-        try:
-            text = fetch(symbol)
-        except TypeError:
-            text = fetch(symbol, "")
+        text = _call()
         kind = classify_response(text)
         attempt += 1
     if kind != "csv":
-        raise RuntimeError(f"Descarga diaria de {symbol} detenida por respuesta no CSV: {kind}")
-    df = parse_daily_csv(text, adjusted=adjusted)
+        raise AlphaVantageError(
+            f"Descarga diaria de {symbol} detenida por respuesta no CSV ({kind}): "
+            f"{redact_secret(response_message(text))[:300]}",
+            kind,
+        )
+    try:
+        df = parse_daily_csv(text, adjusted=adjusted)
+    except ValueError as exc:
+        raise AlphaVantageError(f"Descarga diaria de {symbol}: {exc}", "empty_csv") from exc
     _atomic_to_parquet(df, target)
     return target
 
@@ -263,6 +381,13 @@ def validate_qqq_av(
     """Calcula las 4 validaciones obligatorias de Fase 1 para `reports/qqq_av_validation.md`."""
     expected_sessions = set(pd.to_datetime(grid_expected["session_date"]).dt.date)
     actual_sessions = set(pd.to_datetime(processed_av["session_date"]).dt.date) if not processed_av.empty else set()
+    # El procesado es un left-merge de la rejilla, así que contiene todas las sesiones aunque
+    # el proveedor no haya dado ninguna vela: una sesión imputada por completo también falta.
+    fully_imputed: set = set()
+    if not processed_av.empty:
+        per_sess = processed_av.groupby("session_date")["imputed"].agg(["sum", "size"])
+        fully_imputed = set(pd.to_datetime(per_sess.index[per_sess["sum"] == per_sess["size"]]).date)
+    actual_sessions -= fully_imputed
     missing_sessions = sorted(expected_sessions - actual_sessions)
     n_bars = len(processed_av)
     n_imputed = int(processed_av["imputed"].sum()) if n_bars else 0
@@ -341,12 +466,35 @@ def validate_qqq_av(
     }
 
 
+def validation_verdicts(metrics: dict) -> dict[str, bool | None]:
+    """Umbrales de la Fase 1 (Sección 3 de la spec); None = no evaluable por falta de datos."""
+
+    def _check(value: float, ok: Callable[[float], bool]) -> bool | None:
+        return None if value is None or np.isnan(value) else bool(ok(value))
+
+    return {
+        "sesiones_completas": metrics["missing_sessions"] == 0 and metrics["n_bars"] > 0,
+        "imputadas_lt_0_5_pct": metrics["n_bars"] > 0 and metrics["imputed_pct"] < 0.5,
+        "corr_1m_vs_30m_gt_0_999": _check(metrics["corr_1m_vs_30m"], lambda v: v > 0.999),
+        "diff_1m_vs_30m_lt_0_5_pb": _check(metrics["median_diff_bps_1m_vs_30m"], lambda v: v < 0.5),
+        "corr_av_vs_databento_gt_0_99": _check(metrics["corr_av_vs_databento"], lambda v: v > 0.99),
+    }
+
+
 def format_validation_report(metrics: dict) -> str:
+    verdicts = validation_verdicts(metrics)
+    labels = {True: "PASA", False: "FALLA", None: "NO EVALUABLE (faltan datos)"}
+    verdict_lines = "".join(f"- `{name}`: **{labels[ok]}**\n" for name, ok in verdicts.items())
+    missing_dates = [str(d) for d in metrics.get("missing_session_dates", [])]
     return (
         "# Validación de precios de QQQ (Alpha Vantage)\n\n"
+        "## 0. Veredicto\n"
+        f"{verdict_lines}\n"
         "## 1. Sesiones 2014–2025 frente al calendario NYSE\n"
         f"- Sesiones esperadas NYSE: **{metrics['n_expected_sessions']}**\n"
         f"- Sesiones presentes: **{metrics['n_actual_sessions']}** (faltantes: **{metrics['missing_sessions']}**)\n"
+        f"- Sesiones faltantes o sin ninguna vela real: `{missing_dates[:20] or 'ninguna'}`"
+        f"{' ...' if len(missing_dates) > 20 else ''}\n"
         f"- Velas totales: **{metrics['n_bars']}** | Imputadas: **{metrics['n_imputed']}** (**{metrics['imputed_pct']:.4f} %**)\n"
         f"- Sesiones con > 3 velas imputadas: `{metrics['sessions_gt3_imputed'] or 'ninguna'}`\n\n"
         "## 2. 30 min agregado desde 1 min vs 30 min directo de Alpha Vantage\n"
@@ -363,12 +511,10 @@ def format_validation_report(metrics: dict) -> str:
 
 
 def load_api_key() -> str:
-    from dotenv import load_dotenv
-
-    load_dotenv()
-    key = os.environ.get("ALPHAVANTAGE_API_KEY", "").strip()
-    if not key or key == "TU_KEY_AQUI":
-        raise RuntimeError("Falta ALPHAVANTAGE_API_KEY válida en el entorno o en .env")
+    """ALPHAVANTAGE_API_KEY del entorno, de `.env` o de los Secretos de Colab."""
+    key = load_secret("ALPHAVANTAGE_API_KEY")
+    if not key:
+        raise RuntimeError("Falta ALPHAVANTAGE_API_KEY válida en el entorno, en .env o en los Secretos de Colab")
     return key
 
 
@@ -376,6 +522,7 @@ def main(argv: list[str] | None = None) -> DownloadReport:
     parser = argparse.ArgumentParser(description="Descarga mensual intradiaria y diaria de Alpha Vantage")
     parser.add_argument("--config", default="configs/default.yaml")
     parser.add_argument("--interval", default=None, choices=["1min", "30min", "daily"], help="Intervalo específico o por defecto intraday_intervals")
+    parser.add_argument("--intervals", default=None, help="Lista separada por comas, p. ej. 1min,30min,daily")
     parser.add_argument("--validate", action="store_true", help="Ejecuta la validación y escribe reports/qqq_av_validation.md")
     parser.add_argument("overrides", nargs="*")
     args = parser.parse_args(argv)
@@ -403,21 +550,30 @@ def main(argv: list[str] | None = None) -> DownloadReport:
     api_key = load_api_key()
     sleep_s = max(float(cfg.data.request_sleep_s), 0.85)
 
-    if args.interval == "daily":
-        fetch_daily = make_http_fetch(api_key, function="TIME_SERIES_DAILY_ADJUSTED")
-        out = download_daily(symbol, paths.raw_av_dir(symbol, "daily"), fetch_daily, adjusted=True)
-        print(f"Serie diaria ajustada guardada en: {out}")
-        return DownloadReport(completed=["daily"])
+    if args.intervals:
+        intervals = [x.strip() for x in str(args.intervals).split(",") if x.strip()]
+        unknown = [x for x in intervals if x not in ("1min", "30min", "daily")]
+        if unknown:
+            parser.error(f"--intervals admite 1min, 30min y daily; se recibió {unknown}")
+    elif args.interval:
+        intervals = [args.interval]
+    else:
+        intervals = list(cfg.data.get("intraday_intervals", [cfg.data.interval]))
 
-    intervals = [args.interval] if args.interval else list(cfg.data.get("intraday_intervals", [cfg.data.interval]))
     last_report = DownloadReport()
     for interval in intervals:
+        if interval == "daily":
+            fetch_daily = make_http_fetch(api_key, function="TIME_SERIES_DAILY_ADJUSTED")
+            out = download_daily(symbol, paths.raw_av_dir(symbol, "daily"), fetch_daily, adjusted=True)
+            print(f"Serie diaria ajustada guardada en: {out}")
+            last_report.completed.append("daily")
+            continue
         out_dir = paths.raw_av_dir(symbol, interval)
         fetch = make_http_fetch(api_key, interval=interval, function="TIME_SERIES_INTRADAY")
-        last_report = download_range(symbol, cfg.data.start, cfg.data.end, out_dir, fetch, sleep_s=sleep_s)
+        report = download_range(symbol, cfg.data.start, cfg.data.end, out_dir, fetch, sleep_s=sleep_s)
         print(
-            f"[{symbol} {interval}] Meses completados ahora: {len(last_report.completed)} | "
-            f"ya cacheados: {len(last_report.skipped)} | pendientes: {len(last_report.pending)}"
+            f"[{symbol} {interval}] Meses completados ahora: {len(report.completed)} | "
+            f"ya cacheados: {len(report.skipped)} | pendientes: {len(report.pending)}"
         )
         if interval == "1min":
             resample_av_1m_dir_to_30m(
@@ -426,11 +582,17 @@ def main(argv: list[str] | None = None) -> DownloadReport:
                 symbol=symbol,
                 bar_minutes=int(cfg.data.bar_minutes),
             )
-        if last_report.stop_reason:
-            print(f"Detenido por: {last_report.stop_reason}. Pendientes: {last_report.pending[:5]}{' ...' if len(last_report.pending) > 5 else ''}")
+        last_report = report
+        if report.stop_reason:
+            print(
+                f"Detenido por: {report.stop_reason} ({report.stop_detail}). "
+                f"Pendientes: {report.pending[:5]}{' ...' if len(report.pending) > 5 else ''}"
+            )
             break
     return last_report
 
 
 if __name__ == "__main__":
-    main()
+    # Código de salida distinto de 0 si la descarga quedó a medias, para que un
+    # encadenado de comandos del runbook no siga con meses pendientes.
+    sys.exit(1 if main().stop_reason else 0)

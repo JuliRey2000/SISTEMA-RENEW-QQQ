@@ -19,11 +19,17 @@ import pandas as pd
 
 from src.config import data_paths, load_config
 from src.data.calendar import NY_TZ
+from src.data.fnspid import sanitize_fnspid
 from src.data.fomc import build_fomc_dataframe, get_fomc_schedule
 from src.data.nyt import normalize_nyt_dir
 from src.data.universe import TICKER_TO_ENTITY
 
 log = logging.getLogger(__name__)
+# Peso de un artículo `company` cuando no hay ningún peso conocido antes de su mes
+# (entidad fuera del universo o anterior al primer mes de pesos).
+NO_WEIGHT_FLOOR = 1e-3
+# Peso neutro cuando no existe `ndx_weights_monthly.parquet`: todos los artículos pesan igual.
+NEUTRAL_WEIGHT = 0.05
 CORPUS_COLUMNS = [
     "article_id",
     "ts_utc",
@@ -58,47 +64,72 @@ def build_text_column(df: pd.DataFrame, text_mode: str = "title", max_chars: int
     raise ValueError(f"text_mode desconocido: {text_mode!r}; use 'title' o 'title_summary'")
 
 
+def lagged_weight_table(weights_df: pd.DataFrame) -> pd.DataFrame:
+    """Peso de cada entidad **conocido al empezar** cada mes (índice: mes, columnas: entidad).
+
+    El peso del mes `m` de `ndx_weights_monthly` se calcula con el cierre de fin de `m`,
+    posterior a los artículos de ese mes. Por eso la fila `m` de esta tabla contiene el
+    peso de `m - 1`, arrastrado hacia delante si falta algún mes. Nunca hacia atrás.
+    """
+    piv = weights_df.pivot_table(index="month", columns="entity", values="weight", aggfunc="last")
+    piv.index = pd.PeriodIndex(piv.index.astype(str), freq="M")
+    full = pd.period_range(piv.index.min(), piv.index.max() + 1, freq="M")
+    return piv.reindex(full).shift(1).ffill()
+
+
 def _assign_entity_weights(df: pd.DataFrame, weights_df: pd.DataFrame | None) -> pd.Series:
+    """`entity_weight` causal: suma de los pesos del mes anterior de las entidades del artículo."""
     if df.empty:
         return pd.Series(dtype="float32")
-    if (df["category"] == "macro").all():
-        return pd.Series(1.0, index=df.index, dtype="float32")
+    out = pd.Series(1.0, index=df.index, dtype="float64")
+    is_company = (df["category"] != "macro").to_numpy()
+    if not is_company.any():
+        return out.astype("float32")
+    if weights_df is None or weights_df.empty:
+        out[is_company] = NEUTRAL_WEIGHT
+        return out.astype("float32")
 
-    weight_lookup: dict[tuple[str, str], float] = {}
-    fallback_by_entity: dict[str, float] = {}
-    if weights_df is not None and not weights_df.empty:
-        for _, r in weights_df.iterrows():
-            m = str(r["month"])
-            ent = str(r["entity"])
-            w = float(r["weight"])
-            weight_lookup[(m, ent)] = w
-        fallback_by_entity = weights_df.groupby("entity")["weight"].mean().to_dict()
+    table = lagged_weight_table(weights_df)
+    comp = df.loc[is_company]
+    # Mes del artículo en Nueva York; después del último mes de la tabla se usa el último peso.
+    months = pd.to_datetime(comp["ts_utc"], utc=True).dt.tz_convert(NY_TZ).dt.tz_localize(None).dt.to_period("M")
+    months = months.where(months <= table.index.max(), table.index.max())
+    syms = comp["symbols"] if "symbols" in comp.columns else pd.Series([[]] * len(comp), index=comp.index)
+    exploded = pd.DataFrame({"month": months, "symbol": syms}).explode("symbol").dropna(subset=["symbol"])
+    exploded["entity"] = exploded["symbol"].astype(str).map(lambda t: TICKER_TO_ENTITY.get(t, t))
+    exploded = exploded.reset_index(names="row").drop_duplicates(["row", "entity"])
+    long = table.stack().rename("weight").reset_index()
+    long.columns = ["month", "entity", "weight"]
+    merged = exploded.merge(long, on=["month", "entity"], how="left")
+    w_sum = merged.groupby("row")["weight"].sum(min_count=1)
+    weights = w_sum.reindex(comp.index)
+    n_floor = int(weights.isna().sum())
+    if n_floor:
+        log.warning(
+            "%d de %d artículos company sin peso conocido antes de su mes; se les asigna %.0e",
+            n_floor, len(comp), NO_WEIGHT_FLOOR,
+        )
+    out[is_company] = weights.fillna(NO_WEIGHT_FLOOR).clip(lower=1e-4).to_numpy()
+    return out.astype("float32")
 
-    months = pd.to_datetime(df["ts_utc"], utc=True).dt.strftime("%Y-%m").tolist()
-    cats = df["category"].tolist()
-    syms_col = df["symbols"].tolist() if "symbols" in df.columns else [[] for _ in range(len(df))]
 
-    out_w: list[float] = []
-    for m, cat, syms in zip(months, cats, syms_col):
-        if cat == "macro":
-            out_w.append(1.0)
-            continue
-        if isinstance(syms, (list, tuple, np.ndarray)):
-            sym_list = [str(s) for s in syms]
-        else:
-            sym_list = []
-        entities = sorted({TICKER_TO_ENTITY.get(s, s) for s in sym_list if s})
-        if not entities or not weight_lookup:
-            out_w.append(0.05)
-            continue
-        w_sum = 0.0
-        for ent in entities:
-            val = weight_lookup.get((m, ent))
-            if val is None:
-                val = fallback_by_entity.get(ent, 0.05)
-            w_sum += float(val)
-        out_w.append(max(w_sum, 1e-4))
-    return pd.Series(out_w, index=df.index, dtype="float32")
+def drop_duplicate_articles(df: pd.DataFrame) -> pd.DataFrame:
+    """Quita repeticiones del mismo titular el mismo día con los mismos símbolos (otra URL).
+
+    Ocupan huecos del top-k por vela y cuentan doble en las features `n_*`.
+    """
+    if df.empty:
+        return df
+    key = pd.DataFrame({
+        "source": df["source"].astype(str),
+        "title": df["title"].astype(str).str.lower().str.replace(r"\s+", " ", regex=True).str.strip(),
+        "date": pd.to_datetime(df["ts_utc"], utc=True).dt.tz_convert(NY_TZ).dt.date,
+        "symbols": df["symbols"].map(lambda v: ",".join(sorted(str(x) for x in v)) if isinstance(v, (list, tuple, np.ndarray)) else ""),
+    })
+    dup = key.duplicated(keep="first").to_numpy()
+    if dup.any():
+        log.info("Eliminados %d artículos duplicados por (fuente, titular, fecha, símbolos)", int(dup.sum()))
+    return df.loc[~dup].reset_index(drop=True)
 
 
 def _standardize_part(
@@ -156,12 +187,12 @@ def build_unified_corpus(
 
     company_parts = [p for p in (fn_pre, av_post) if not p.empty]
     company_df = pd.concat(company_parts, ignore_index=True) if company_parts else pd.DataFrame(columns=CORPUS_COLUMNS[1:])
-    company_df = company_df.sort_values("ts_utc", kind="stable").reset_index(drop=True)
+    company_df = drop_duplicate_articles(company_df.sort_values("ts_utc", kind="stable").reset_index(drop=True))
     company_df.insert(0, "article_id", np.arange(len(company_df), dtype="int64"))
 
     macro_parts = [p for p in (nyt_std, fomc_std) if not p.empty]
     macro_df = pd.concat(macro_parts, ignore_index=True) if macro_parts else pd.DataFrame(columns=CORPUS_COLUMNS[1:])
-    macro_df = macro_df.sort_values("ts_utc", kind="stable").reset_index(drop=True)
+    macro_df = drop_duplicate_articles(macro_df.sort_values("ts_utc", kind="stable").reset_index(drop=True))
     macro_df.insert(0, "article_id", np.arange(len(macro_df), dtype="int64"))
 
     all_parts = [p.drop(columns=["article_id"]) for p in (company_df, macro_df) if not p.empty]
@@ -200,7 +231,11 @@ def evaluate_overlap_calibration(overlap_df: pd.DataFrame, probs_df: pd.DataFram
         }
     m = overlap_df.merge(probs_df[["article_id", "p_pos", "p_neg"]], on="article_id", how="inner")
     m["score"] = m["p_pos"].astype(float) - m["p_neg"].astype(float)
-    m["date_et"] = pd.to_datetime(m["ts_utc"], utc=True).dt.tz_convert(NY_TZ).dt.date
+    ts = pd.to_datetime(m["ts_utc"], utc=True)
+    # Un artículo solo-fecha (00:00 UTC del día D) convertido a Nueva York cae en D-1:
+    # su fecha es la del sello. Sin esto FNSPID del día D se comparaba con AV de D-1.
+    date_only = (m["time_known"].to_numpy() == 0) if "time_known" in m.columns else np.zeros(len(m), dtype=bool)
+    m["date_et"] = np.where(date_only, ts.dt.date, ts.dt.tz_convert(NY_TZ).dt.date)
 
     daily_counts = m.groupby(["source", "date_et"]).size().unstack("source", fill_value=0)
     daily_stats: dict[str, dict[str, float]] = {}
@@ -288,8 +323,10 @@ def format_overlap_report(cal: dict) -> str:
         "",
         "## 4. Propuesta de normalización",
         "",
-        "1. **Conteos (`n_*`)**: z-score rodante causal por fuente (`window = 65` velas) para absorber el cambio de tasa de cobertura entre FNSPID y Alpha Vantage en `switchover_date = 2024-01-01`.",
-        "2. **Scores de sentimiento (`p_pos - p_neg`)**: como ambos corpus se codifican exactamente con el mismo FinBERT congelado sobre titulares (`text_mode = title`), si los cuantiles en el solape difieren, se ajusta un mapeo monótono por cuantiles `AV -> FNSPID` estimado exclusivamente sobre `2022-03-01..2023-12-31`.",
+        "Estas dos medidas son una **propuesta sin implementar en el pipeline de entrenamiento**; decidir con las cifras de arriba.",
+        "",
+        "1. **Conteos (`n_*`)**: z-score rodante causal por fuente para absorber el cambio de tasa de cobertura entre FNSPID y Alpha Vantage en `switchover_date`. Existe `normalize_counts_by_regime` en `src/features/news_features.py` (ventana por defecto de 65 velas), pero `src/features/pipeline.py` no la llama.",
+        "2. **Scores de sentimiento (`p_pos - p_neg`)**: ambos corpus se codifican con el mismo FinBERT congelado; si los cuantiles del solape difieren, ajustar un mapeo monótono por cuantiles `AV -> FNSPID` estimado solo sobre el solape. No implementado.",
     ])
     return "\n".join(lines)
 
@@ -298,15 +335,46 @@ def main(argv: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     parser = argparse.ArgumentParser(description="Construye news_all.parquet y news_overlap.parquet")
     parser.add_argument("--config", default="configs/default.yaml")
     parser.add_argument("--report", default="reports/news_overlap.md", help="Ruta del informe de solape")
+    parser.add_argument(
+        "--allow-missing", default="",
+        help="Entradas que se aceptan ausentes, separadas por comas: fnspid, av, nyt, fomc, weights o all",
+    )
     parser.add_argument("overrides", nargs="*")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = load_config(args.config, args.overrides)
     paths = data_paths(cfg)
 
-    fn_df = pd.read_parquet(paths.news_ndx) if paths.news_ndx.exists() else None
+    # Cada entrada ausente degradaba el corpus en silencio (sin NYT se pierden ~63.000
+    # artículos macro, sin AV quedan 2024-2025 sin noticias de empresa, sin pesos todos
+    # los artículos pesan igual). Ahora hay que aceptarlo de forma explícita.
+    inputs = {
+        "fnspid": paths.news_ndx,
+        "av": paths.news_av,
+        "nyt": paths.raw_nyt_dir,
+        "fomc": paths.raw_fomc_dir,
+        "weights": paths.ndx_weights,
+    }
+    missing = [name for name, path in inputs.items() if not Path(path).exists()]
+    allowed = {x.strip() for x in str(args.allow_missing).split(",") if x.strip()}
+    not_allowed = [name for name in missing if name not in allowed and "all" not in allowed]
+    if not_allowed:
+        raise FileNotFoundError(
+            f"Faltan entradas del corpus: {[(n, str(inputs[n])) for n in not_allowed]}. "
+            f"Ejecuta antes sus etapas o acepta el corpus incompleto con --allow-missing {','.join(not_allowed)}"
+        )
+    for name in missing:
+        log.warning("Corpus SIN la entrada '%s' (%s): resultado incompleto, solo para pruebas", name, inputs[name])
+
+    fn_df = sanitize_fnspid(pd.read_parquet(paths.news_ndx), str(cfg.news.fnspid.end)) if paths.news_ndx.exists() else None
     av_df = pd.read_parquet(paths.news_av) if paths.news_av.exists() else None
-    nyt_df = normalize_nyt_dir(paths.raw_nyt_dir, set(cfg.news.nyt.news_desks), list(cfg.news.nyt.macro_keywords)) if paths.raw_nyt_dir.exists() else None
+    nyt_df = (
+        normalize_nyt_dir(
+            paths.raw_nyt_dir, set(cfg.news.nyt.news_desks), list(cfg.news.nyt.macro_keywords),
+            intraday_time=bool(cfg.news.nyt.get("intraday_time", False)),
+        )
+        if paths.raw_nyt_dir.exists() else None
+    )
     fomc_sched = get_fomc_schedule(cfg.news.nyt.start, cfg.news.nyt.end)
     fomc_df = build_fomc_dataframe(fomc_sched, paths.raw_fomc_dir)
     weights_df = pd.read_parquet(paths.ndx_weights) if paths.ndx_weights.exists() else None
