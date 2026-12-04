@@ -74,7 +74,7 @@ def test_phase0_default_and_smoke_config_keys():
     assert cfg.data.interval == "30min"
     assert cfg.data.intraday_intervals == ["1min", "30min"]
     assert cfg.news.text_mode == "title"
-    assert cfg.news.switchover_date == "2024-01-01"
+    assert cfg.news.switchover_date == "2023-12-11"
     assert cfg.news.overlap_start == "2022-03-01"
     assert cfg.news.categories == ["company", "macro"]
     assert cfg.news.k_company_in == 8

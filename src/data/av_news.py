@@ -91,10 +91,13 @@ def make_av_news_fetch(
     - `Information: Invalid inputs` (ticker que la API no reconoce) se devuelve como
       ventana vacía marcada con `_av_info`, para no repetir la llamada y poder listarla
       en el informe.
-    - Límites de tasa y avisos desconocidos se reintentan con espera; si persisten, o
-      ante cualquier otra respuesta, se lanza RuntimeError y no se guarda nada.
+    - Límites de tasa, avisos desconocidos y cuerpos ilegibles (`other`: HTML de pasarela,
+      JSON cortado o vacío; en la descarga real apareció uno suelto tras ~7 500 llamadas)
+      se reintentan con espera; si persisten, o ante un `Error Message` o un endpoint
+      premium, se lanza RuntimeError y no se guarda nada.
     """
     session = session or requests.Session()
+    retryable = (*RETRYABLE_KINDS, "other")
 
     def fetch_params(extra_params: dict) -> dict:
         params = {
@@ -109,9 +112,11 @@ def make_av_news_fetch(
             if kind == "json_ok":
                 return json.loads(text)
             message = redact_secret(response_message(text), api_key)[:300]
+            if kind == "other":
+                message = f"cuerpo ilegible de {len(text)} caracteres"
             if kind == "invalid_inputs":
                 return {"feed": [], "_av_info": message}
-            if kind in RETRYABLE_KINDS and attempt < max_retries:
+            if kind in retryable and attempt < max_retries:
                 wait = retry_backoff_s * (2 ** attempt)
                 log.warning("NEWS_SENTIMENT respondió %s (%s); reintento %d/%d tras %.1f s", kind, message, attempt + 1, max_retries, wait)
                 sleep_fn(wait)
@@ -404,6 +409,55 @@ def normalize_av_news(
     df = df[cols]
     _atomic_to_parquet(df, out_path)
     return df
+
+
+_TITLE_YEAR = r"\b(20[0-3]\d)\b"
+
+
+def sanitize_av_news(
+    news: pd.DataFrame,
+    intraday_time: bool = False,
+    drop_publishers: list[str] | tuple[str, ...] = (),
+) -> pd.DataFrame:
+    """Aplica a `news_av.parquet` las reglas de fecha decididas con la descarga real (2026-12-04).
+
+    Idempotente; no repite llamadas a la API ni toca el parquet.
+
+    - Editores vetados (`news.av.drop_publishers`): páginas que se reescriben y conservan
+      un sello antiguo (fichas de MarketBeat tituladas "... 2026" con sello de 2018) o
+      informes de mercado intemporales. Su texto es posterior a su sello.
+    - Titulares que citan un año posterior al de su sello: misma contaminación en
+      cualquier editor. Descarta también previsiones legítimas ("... by 2030"); es el
+      precio de no dejar pasar texto del futuro.
+    - `intraday_time=False`: se quita la hora y el sello pasa a la medianoche UTC de su día
+      de calendario UTC, igual que FNSPID, de modo que D7 lo asigna a la primera vela de
+      la sesión siguiente a ese día. La hora de `time_published` no es la de publicación:
+      las notas de cierre de MarketWatch (reales ~16:30 ET) llegan selladas 16:30 "UTC",
+      el comunicado de resultados de NVIDIA del 2025-11-19 (21:20 UTC) llega sellado
+      07:36, y la hora más frecuente del día se desplaza de un trimestre a otro.
+    """
+    if news is None or news.empty:
+        return news
+    out = news.copy()
+    out["ts_utc"] = pd.to_datetime(out["ts_utc"], utc=True)
+    n0 = len(out)
+    banned = {str(p).strip().lower() for p in drop_publishers}
+    if banned and "publisher" in out.columns:
+        out = out[~out["publisher"].astype(str).str.strip().str.lower().isin(banned)]
+    n1 = len(out)
+    title_year = pd.to_numeric(
+        out["title"].astype(str).str.extractall(_TITLE_YEAR)[0], errors="coerce"
+    ).groupby(level=0).max().reindex(out.index)
+    out = out[~(title_year > out["ts_utc"].dt.year)]
+    n2 = len(out)
+    if not intraday_time:
+        out["ts_utc"] = out["ts_utc"].dt.normalize()
+        out["time_known"] = np.int8(0)
+    log.info(
+        "AV news saneado: %d -> %d artículos (%d de editores vetados, %d con titular de un año posterior al sello); hora intradía %s",
+        n0, n2, n0 - n1, n1 - n2, "conservada" if intraday_time else "descartada",
+    )
+    return out.reset_index(drop=True)
 
 
 def check_time_published_utc(df: pd.DataFrame, window_h: float = 12.0) -> dict:

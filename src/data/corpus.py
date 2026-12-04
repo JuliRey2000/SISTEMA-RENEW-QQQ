@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 
 from src.config import data_paths, load_config
+from src.data.av_news import sanitize_av_news
 from src.data.calendar import NY_TZ
 from src.data.fnspid import sanitize_fnspid
 from src.data.fomc import build_fomc_dataframe, get_fomc_schedule
@@ -368,6 +369,12 @@ def main(argv: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
 
     fn_df = sanitize_fnspid(pd.read_parquet(paths.news_ndx), str(cfg.news.fnspid.end)) if paths.news_ndx.exists() else None
     av_df = pd.read_parquet(paths.news_av) if paths.news_av.exists() else None
+    if av_df is not None:
+        av_df = sanitize_av_news(
+            av_df,
+            intraday_time=bool(cfg.news.av.get("intraday_time", False)),
+            drop_publishers=list(cfg.news.av.get("drop_publishers", [])),
+        )
     nyt_df = (
         normalize_nyt_dir(
             paths.raw_nyt_dir, set(cfg.news.nyt.news_desks), list(cfg.news.nyt.macro_keywords),

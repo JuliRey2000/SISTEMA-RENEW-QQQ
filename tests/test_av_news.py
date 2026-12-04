@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -176,6 +177,24 @@ def test_fetch_retries_unknown_notices_and_never_returns_a_payload_without_feed(
         fetch({"tickers": "AAPL"})
 
 
+def test_fetch_retries_a_transient_unreadable_body_and_stops_if_it_persists():
+    """Un cuerpo ilegible suelto (HTML de pasarela, JSON cortado, vacío) no aborta la descarga."""
+    from src.data.av_news import make_av_news_fetch
+
+    for garbage in ("", "<html>502 Bad Gateway</html>", TRAP_FEED[:40], "{}"):
+        session = _FakeSession([garbage, TRAP_FEED])
+        sleeps = []
+        fetch = make_av_news_fetch("CLAVE", session=session, retry_backoff_s=1.0, sleep_fn=sleeps.append)
+        assert len(fetch({"topics": "earnings"})["feed"]) == 2
+        assert sleeps == [1.0] and session.calls == 2
+
+    session = _FakeSession(["<html>CLAVE</html>"] * 3)
+    fetch = make_av_news_fetch("CLAVE", session=session, max_retries=2, retry_backoff_s=0.0, sleep_fn=lambda _: None)
+    with pytest.raises(RuntimeError, match="other") as info:
+        fetch({"topics": "earnings"})
+    assert session.calls == 3 and "CLAVE" not in str(info.value)
+
+
 def test_invalid_inputs_window_is_stored_as_marked_empty_and_reported(tmp_path):
     from src.data.av_news import make_av_news_fetch, scan_raw_windows
 
@@ -305,3 +324,39 @@ def test_tz_check_detects_eastern_time_labelled_as_utc():
     bad = check_time_published_utc(corpus(-4.0))
     assert bad["verdict"].startswith("SOSPECHA DE HORA ET")
     assert check_time_published_utc(corpus(0.0).iloc[:1])["verdict"].startswith("NO CONCLUYENTE")
+
+
+def test_sanitize_av_news_drops_contaminated_rows_and_removes_the_unreliable_hour():
+    """Decisión D-a del 2026-12-04: la hora de AV no es fiable; fuentes y titulares con fecha contaminada fuera."""
+    from src.data.av_news import sanitize_av_news
+
+    df = pd.DataFrame({
+        "ts_utc": pd.to_datetime([
+            "2018-06-22 04:09:41", "2025-11-19 07:36:18", "2024-03-05 02:15:00",
+            "2024-12-20 15:00:00", "2024-05-31 00:00:00", "2025-10-29 16:30:00",
+        ], utc=True),
+        "time_known": np.array([1, 1, 1, 1, 0, 1], dtype="int8"),
+        "publisher": ["MarketBeat", "NVIDIA Newsroom", "Reuters", "Reuters", "Changelly", "MarketWatch"],
+        "title": [
+            "Invesco KBW Bank ETF (KBWB) Dividend Yield, Date & History",
+            "NVIDIA Announces Financial Results for Third Quarter Fiscal 2026",
+            "Apple shares fall after 2023 sales miss",
+            "Chipmakers to watch in 2025",
+            "16 Best AI Stocks to Buy in 2025",
+            "FactSet stock underperforms Wednesday when compared to competitors",
+        ],
+    })
+    out = sanitize_av_news(df, intraday_time=False, drop_publishers=["marketbeat"])
+    # Fuera: el editor vetado y los tres titulares que citan un año posterior al del sello.
+    assert out["publisher"].tolist() == ["Reuters", "MarketWatch"]
+    # Sin hora: `time_known = 0` y sello en la medianoche UTC de su día de calendario UTC,
+    # para que D7 lo lleve a la sesión siguiente a ese día (nunca a una vela anterior).
+    assert (out["time_known"] == 0).all()
+    assert out["ts_utc"].tolist() == [pd.Timestamp("2024-03-05", tz="UTC"), pd.Timestamp("2025-10-29", tz="UTC")]
+    # Idempotente y sin tocar la entrada.
+    assert sanitize_av_news(out, intraday_time=False, drop_publishers=["marketbeat"]).equals(out)
+    assert df["time_known"].tolist() == [1, 1, 1, 1, 0, 1]
+
+    kept = sanitize_av_news(df, intraday_time=True, drop_publishers=[])
+    assert len(kept) == 3 and kept["time_known"].tolist() == [1, 1, 1]
+    assert kept["ts_utc"].iloc[1] == pd.Timestamp("2024-03-05 02:15:00", tz="UTC")

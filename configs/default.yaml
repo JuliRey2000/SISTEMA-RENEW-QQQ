@@ -36,7 +36,7 @@ databento:
 
 news:
   text_mode: title             # title | title_summary
-  switchover_date: "2024-01-01"
+  switchover_date: "2023-12-11"   # día siguiente al último sello fiable de FNSPID (news.fnspid.end); desde aquí, Alpha Vantage
   overlap_start: "2022-03-01"
   categories: [company, macro]
   k_company_in: 8
@@ -51,6 +51,12 @@ news:
     end: "2025-12-31"
     relevance_min: 0.25
     requests_per_min: 75
+    # Medido con la descarga real (2026-12-04): la hora de `time_published` no es la de
+    # publicación (MarketWatch llega en hora ET etiquetada como UTC; hay comunicados
+    # sellados 11-14 h antes de emitirse). Con false, AV entra solo con fecha, como FNSPID.
+    intraday_time: false
+    # Editores cuyo texto es posterior a su sello (páginas que se reescriben, informes intemporales).
+    drop_publishers: [MarketBeat, Intellectia AI, openPR.com, newstrail.com, TIKR.com]
     topics: [economy_monetary, economy_macro, economy_fiscal, financial_markets, technology, earnings]
   nyt:
     start: "2014-12-01"
