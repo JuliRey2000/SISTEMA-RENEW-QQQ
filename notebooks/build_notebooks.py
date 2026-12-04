@@ -1,4 +1,4 @@
-"""Genera exploration.ipynb y validation.ipynb con nbformat.
+"""Genera exploration.ipynb, validation.ipynb y colab_run.ipynb con nbformat.
 
 Se generan por código para que su contenido esté versionado como texto legible
 y sea reproducible. Ejecutar: python notebooks/build_notebooks.py
@@ -178,6 +178,89 @@ for _, row in children.iterrows():
 ]
 
 
+COLAB_RUN_CELLS = [
+    new_markdown_cell("""# Ejecución en Colab: embeddings FinBERT y entrenamiento walk-forward
+
+Este notebook se abre en VS Code y se ejecuta en un servidor de Colab con GPU
+(`Select Kernel` > `Colab` > servidor nuevo con GPU). El código se clona de GitHub
+en el disco del servidor y los datos y resultados viven en Drive
+(`MyDrive/qqq_hybrid`, el `data.root` de `configs/colab.yaml`), para que sobrevivan
+si la sesión se corta.
+
+Antes de ejecutarlo: sube a `MyDrive/qqq_hybrid/` el archivo `datos_colab.zip` que
+genera `python scripts/empaquetar_para_colab.py` en local."""),
+    new_code_cell('''import os, shutil, subprocess, sys
+from pathlib import Path
+
+# MLflow 3.16 o superior requiere esta opción para el almacén de disco en Drive
+os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")
+
+REPO_URL = "https://github.com/JuliRey2000/SISTEMA-RENEW-QQQ.git"
+BRANCH = "feat/datos-av-noticias"
+REPO_DIR = Path("/content/qqq_hybrid")
+DATA_ROOT = Path("/content/drive/MyDrive/qqq_hybrid")  # igual que data.root en configs/colab.yaml
+CONFIG = "configs/colab.yaml"
+
+from google.colab import drive
+drive.mount("/content/drive")
+if REPO_DIR.exists():
+    subprocess.run(["git", "-C", str(REPO_DIR), "pull", "--ff-only"], check=True)
+else:
+    subprocess.run(["git", "clone", "--branch", BRANCH, REPO_URL, str(REPO_DIR)], check=True)
+os.chdir(REPO_DIR)
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", "requirements.txt"], check=True)
+sys.path.insert(0, str(REPO_DIR))
+print("Directorio:", Path.cwd(), "| config:", CONFIG)'''),
+    new_markdown_cell("## 1. GPU y datos de entrada"),
+    new_code_cell('''import torch
+
+if not torch.cuda.is_available():
+    raise RuntimeError("El servidor no tiene GPU: elige un servidor de Colab con GPU antes de seguir")
+print("GPU:", torch.cuda.get_device_name(0))
+
+# El zip se descomprime solo si es más reciente que el corpus ya presente en Drive
+zip_path = DATA_ROOT / "datos_colab.zip"
+corpus = DATA_ROOT / "processed" / "news_all.parquet"
+if zip_path.exists() and (not corpus.exists() or zip_path.stat().st_mtime > corpus.stat().st_mtime):
+    shutil.unpack_archive(zip_path, DATA_ROOT)
+    print("Descomprimido", zip_path.name)
+
+required = ["qqq_30min.parquet", "qqq_30min.meta.json", "news_all.parquet", "news_aligned.parquet"]
+missing = [name for name in required if not (DATA_ROOT / "processed" / name).exists()]
+if missing:
+    raise FileNotFoundError(f"Faltan en {DATA_ROOT / 'processed'}: {missing}. Sube datos_colab.zip a {DATA_ROOT}")
+for name in required:
+    print(f"{name}: {(DATA_ROOT / 'processed' / name).stat().st_size / 1e6:.1f} MB")'''),
+    new_markdown_cell("""## 2. Embeddings FinBERT
+
+Reanudable por bloques. Si el corpus cambió desde la última vez, se niega a continuar;
+en ese caso añade `--force` al comando."""),
+    new_code_cell('''!{sys.executable} -m src.data.embeddings --config {CONFIG}'''),
+    new_markdown_cell("""## 3. Entrenamiento walk-forward (7 pliegues)
+
+Si la sesión se corta, vuelve a ejecutar las celdas desde el principio: los pliegues
+terminados se reutilizan por su marcador `.done`."""),
+    new_code_cell('''!{sys.executable} -m src.train --config {CONFIG}'''),
+    new_markdown_cell("""## 4. Empaquetar resultados
+
+Deja en Drive `resultados_colab.zip` con las predicciones fuera de muestra, las métricas
+y figuras de MLflow y los JSON de cada pliegue, sin los pesos de los modelos ni los
+embeddings (siguen en Drive). Descárgalo y descomprímelo en `data/` del repo local."""),
+    new_code_cell('''import zipfile
+
+SKIP_SUFFIXES = {".pt", ".npy", ".done"}
+out_zip = DATA_ROOT / "resultados_colab.zip"
+n_files = 0
+with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+    for folder in ("artifacts", "mlruns"):
+        for path in sorted((DATA_ROOT / folder).rglob("*")):
+            if path.is_file() and path.suffix not in SKIP_SUFFIXES:
+                zf.write(path, path.relative_to(DATA_ROOT))
+                n_files += 1
+print(f"{out_zip}: {n_files} archivos, {out_zip.stat().st_size / 1e6:.1f} MB")'''),
+]
+
+
 def build_exploration() -> nbformat.NotebookNode:
     nb = new_notebook(cells=EXPLORATION_CELLS, metadata={"kernelspec": {"name": "python3", "display_name": "Python 3", "language": "python"}, "language_info": {"name": "python"}})
     return nb
@@ -188,10 +271,16 @@ def build_validation() -> nbformat.NotebookNode:
     return nb
 
 
+def build_colab_run() -> nbformat.NotebookNode:
+    nb = new_notebook(cells=COLAB_RUN_CELLS, metadata={"kernelspec": {"name": "python3", "display_name": "Python 3", "language": "python"}, "language_info": {"name": "python"}})
+    return nb
+
+
 def main() -> None:
     here = Path(__file__).parent
     nbformat.write(build_exploration(), here / "exploration.ipynb")
     nbformat.write(build_validation(), here / "validation.ipynb")
+    nbformat.write(build_colab_run(), here / "colab_run.ipynb")
     print("Notebooks escritos en", here)
 
 

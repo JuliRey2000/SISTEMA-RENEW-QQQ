@@ -4,7 +4,7 @@ from pathlib import Path
 import nbformat
 import pytest
 
-from notebooks.build_notebooks import build_exploration, build_validation
+from notebooks.build_notebooks import build_colab_run, build_exploration, build_validation
 
 NOTEBOOKS_DIR = Path(__file__).resolve().parent.parent / "notebooks"
 
@@ -51,7 +51,7 @@ def test_validation_notebook_is_valid_and_complete():
 
 @pytest.mark.parametrize(
     ("nombre", "builder"),
-    [("exploration.ipynb", build_exploration), ("validation.ipynb", build_validation)],
+    [("exploration.ipynb", build_exploration), ("validation.ipynb", build_validation), ("colab_run.ipynb", build_colab_run)],
 )
 def test_los_ipynb_versionados_coinciden_con_los_que_genera_el_modulo(nombre, builder):
     path = NOTEBOOKS_DIR / nombre
