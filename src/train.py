@@ -319,6 +319,9 @@ def run_fold(
         "emb_fp": emb_fp,
         "cache_version": CACHE_VERSION,
     }
+    if not cfg.news.get("enabled", True):
+        # Solo se añade al desactivar: así las huellas de los modelos con noticias no cambian.
+        meta["news_enabled"] = False
     arrays = [
         fold_data.train_pos,
         fold_data.val_pos,

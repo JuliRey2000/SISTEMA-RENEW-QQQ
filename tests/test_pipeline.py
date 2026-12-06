@@ -82,3 +82,15 @@ def test_near_constant_columns_are_not_selected_and_scaled_features_are_clipped(
     col = list(frame.features.columns).index("spike")
     z_spike = (1.0 - data.feature_scaler.mean_[col]) / data.feature_scaler.scale_[col]
     assert z_spike > 10.0
+
+
+def test_feature_frame_sin_noticias_solo_ofrece_variables_de_precio():
+    cfg = load_config("configs/smoke.yaml", overrides=["cv.lookback=20", "features.mrmr_k=4", "news.enabled=false"])
+    bundle = make_synthetic_bundle(n_bars=1500, n_articles=200, start="2021-01-04", seed=0, d_emb=16)
+    frame = build_feature_frame(bundle, cfg, ffd_d=0.4)
+    assert set(INDICATOR_COLUMNS) | {"ffd_logclose"} == set(frame.features.columns)
+
+    test_start = first_index_at_or_after(frame.grid["ts_close"], "2021-05-03")
+    fold = purged_walk_forward(1500, test_start, n_folds=2, horizon=65, val_frac=0.1)[0]
+    data = prepare_fold(frame, fold, cfg)
+    assert not set(data.feature_names) & set(NEWS_FEATURE_COLUMNS)

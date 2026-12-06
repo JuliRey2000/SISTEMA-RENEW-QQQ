@@ -104,3 +104,38 @@ def test_build_model_from_smoke_config():
     assert isinstance(model, HybridModel)
     assert model.text.pos_emb.shape[0] == cfg.news.text_window
     assert model.text.seg_emb.num_embeddings == 4
+
+
+def test_modelo_sin_texto_ignora_las_noticias_y_reporta_la_compuerta_cerrada():
+    torch.manual_seed(0)
+    model = HybridModel(n_vars=5, d_model=8, n_heads=2, dropout=0.0, d_emb=16, text_window=3, d_att_text=8, n_segments=4, use_text=False)
+    B, L, M, S, K = 2, 6, 3, 4, 4
+    x_num = torch.randn(B, L, 5)
+
+    def pasada(seed: int) -> dict:
+        gen = torch.Generator().manual_seed(seed)
+        return model(
+            x_num=x_num,
+            text_emb=torch.randn(B, M, S, K, 16, generator=gen).half(),
+            text_mask=torch.rand(B, M, S, K, generator=gen) > 0.5,
+            text_known=torch.ones(B, M, S, K),
+            text_weight=torch.ones(B, M, S, K),
+        )
+
+    una, otra = pasada(1), pasada(2)
+    assert una["pred"].shape == (B, 2)
+    torch.testing.assert_close(una["pred"], otra["pred"])
+    assert float(una["gate_mean"]) == 0.0 and float(una["gate_mean_all_positions"]) == 0.0
+    torch.testing.assert_close(una["gate_sample"], torch.zeros(B))
+    assert not [name for name, _ in model.named_parameters() if name.startswith(("text.", "fusion."))]
+    una["pred"].sum().backward()
+    for name, sub in (("tft", model.tft), ("heads", model.heads)):
+        assert [p.grad for p in sub.parameters() if p.grad is not None], f"sin gradiente en {name}"
+
+
+def test_build_model_quita_la_rama_de_texto_con_news_enabled_false():
+    con = build_model(load_config("configs/smoke.yaml"), n_vars=5)
+    sin = build_model(load_config("configs/smoke.yaml", overrides=["news.enabled=false"]), n_vars=5)
+    assert [name for name, _ in con.named_parameters() if name.startswith("text.")]
+    assert not [name for name, _ in sin.named_parameters() if name.startswith(("text.", "fusion."))]
+    assert count_parameters(sin) < count_parameters(con)

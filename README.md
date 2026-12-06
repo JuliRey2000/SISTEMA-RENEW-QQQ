@@ -87,6 +87,7 @@ Etapas incompletas: `ohlcv_loader` falla si faltan meses o hay sesiones sin ning
 - Al empezar el entrenamiento en Colab (`configs/colab.yaml`), `embeddings/cls_fp16.npy` se copia una vez al disco local (`/content/emb_cache`) y se mapea desde ahí.
 - Cada etapa es idempotente y reanudable. `train.py` reutiliza `artifacts/ffd.json`, `features/candle_mean_cls.npy`, `timegan.pt` y `model_best.pt` solo si el marcador `.done` coincide con la huella `sha256` que incluye datos, pliegues, $S = 4$, `text_mode`, `news_k`, `art_weight`, el contenido de los embeddings y `CACHE_VERSION` (constante de `src/train.py`; súbela si cambias el código del modelo o del GAN).
 - Ablación sin inyección sintética: `python -m src.train --config configs/default.yaml gan.enabled=false data.root=./data_sin_gan`. Usa otro `data.root` (con los mismos `processed/` y `embeddings/`): las variantes comparten `artifacts/fold{k}` y la ablación pisaría los pesos del modelo principal.
+- Ablación sin noticias: `python -m src.train --config configs/default.yaml news.enabled=false gan.enabled=false data.root=./data/sin_noticias`. Con `news.enabled=false` el modelo se queda en el TFT y los cabezales (sin rama de texto ni atención cruzada), las variables de sentimiento no se ofrecen a mRMR y la compuerta se registra en 0. También necesita su propio `data.root`.
 
 Para inspeccionar MLflow en Windows PowerShell:
 

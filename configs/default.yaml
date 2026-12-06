@@ -35,6 +35,7 @@ databento:
   qqq_end: "2026-09-30"
 
 news:
+  enabled: true                # false = ablación sin noticias: ni rama de texto en el modelo ni variables de sentimiento
   text_mode: title             # title | title_summary
   switchover_date: "2023-12-11"   # día siguiente al último sello fiable de FNSPID (news.fnspid.end); desde aquí, Alpha Vantage
   overlap_start: "2022-03-01"

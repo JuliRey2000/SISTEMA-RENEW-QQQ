@@ -35,8 +35,9 @@ class FeatureFrame:
 def build_feature_frame(bundle: DataBundle, cfg: Config, ffd_d: float | None = None) -> FeatureFrame:
     ohlcv = bundle.ohlcv.reset_index(drop=True)
     features = compute_indicators(ohlcv)
-    news = compute_news_features(bundle.aligned, bundle.probs, ohlcv["ts_close"], halflife=cfg.features.news_halflife)
-    features = pd.concat([features, news], axis=1)
+    if cfg.news.get("enabled", True):
+        news = compute_news_features(bundle.aligned, bundle.probs, ohlcv["ts_close"], halflife=cfg.features.news_halflife)
+        features = pd.concat([features, news], axis=1)
     log_close = np.log(ohlcv["close"].to_numpy(dtype=float))
     if ffd_d is not None:
         features["ffd_logclose"] = frac_diff_ffd(log_close, ffd_d, cfg.features.ffd_tau)

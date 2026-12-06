@@ -199,3 +199,23 @@ def test_done_marker_is_cleared_before_retraining_and_embeddings_content_is_fing
     assert emb_fingerprint(emb_a) == emb_fingerprint(emb_a.copy())
     assert emb_fingerprint(emb_a) != emb_fingerprint(emb_b)
     assert emb_fingerprint(np.zeros((0, 8), dtype=np.float16)) != emb_fingerprint(emb_a)
+
+
+def test_news_enabled_false_entrena_sin_noticias_y_no_reutiliza_el_modelo_con_noticias(tmp_path):
+    from src.features.news_features import NEWS_FEATURE_COLUMNS
+
+    root = tmp_path / "data"
+    tracking = (tmp_path / "mlruns").as_posix()
+    main(_smoke_args(root, tracking, "gan.enabled=false"))
+    antes = _artifact_mtimes(root)
+
+    run_id = main(_smoke_args(root, tracking, "gan.enabled=false", "news.enabled=false"))
+    despues = _artifact_mtimes(root)
+    assert all(despues[name] > antes[name] for name in antes), "se reutilizó un modelo entrenado con noticias"
+
+    for k in (0, 1):
+        features = json.loads((root / "artifacts" / f"fold{k}" / "mrmr_features.json").read_text(encoding="utf-8"))
+        assert not set(features) & set(NEWS_FEATURE_COLUMNS)
+    for child in _child_runs(tracking, run_id):
+        assert child.data.metrics["test/text_gate_mean"] == 0.0
+    assert mlflow.MlflowClient(tracking_uri=tracking).get_run(run_id).data.params["news.enabled"] == "False"

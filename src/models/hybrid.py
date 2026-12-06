@@ -24,12 +24,15 @@ class HybridModel(nn.Module):
         d_att_text: int,
         n_horizons: int = 2,
         n_segments: int = len(SEGMENTS),
+        use_text: bool = True,
     ):
         super().__init__()
         self.n_segments = n_segments
+        self.use_text = use_text
         self.tft = TFTEncoder(n_vars, d_model, n_heads, dropout)
-        self.text = TextBranch(d_emb, d_model, text_window, d_att_text, n_segments=n_segments)
-        self.fusion = TextTimeCrossAttention(d_model, n_heads, dropout)
+        # Sin texto (`news.enabled: false`) el modelo es solo el TFT y los cabezales.
+        self.text = TextBranch(d_emb, d_model, text_window, d_att_text, n_segments=n_segments) if use_text else None
+        self.fusion = TextTimeCrossAttention(d_model, n_heads, dropout) if use_text else None
         self.heads = MultiHorizonHeads(d_model, n_horizons, dropout)
 
     def forward(
@@ -58,8 +61,22 @@ class HybridModel(nn.Module):
           para predecir.
 
         Ninguna de las tres participa en el flujo de gradiente (van con `detach`).
+
+        Con `use_text=False` los argumentos de texto se ignoran, la predicción sale de
+        `H[:, -1]` y las tres lecturas de la compuerta valen 0.
         """
         H, vsn_weights = self.tft(x_num)
+        if not self.use_text:
+            zero = H.new_zeros(())
+            return {
+                "pred": self.heads(H[:, -1]),
+                "gate_mean": zero,
+                "gate_sample": H.new_zeros(H.shape[0]),
+                "gate_mean_all_positions": zero,
+                "vsn_weights": vsn_weights,
+                "article_attn": None,
+                "cross_attn": None,
+            }
         T, article_attn = self.text(text_emb, text_mask, text_known, weight=text_weight)
         fused, gate, cross_attn = self.fusion(H, T)
         # Este corte a la última posición de consulta es lo que sostiene la causalidad de la
@@ -89,6 +106,7 @@ def build_model(cfg: Config, n_vars: int, n_segments: int = len(SEGMENTS)) -> Hy
         text_window=cfg.news.text_window,
         d_att_text=cfg.model.d_att_text,
         n_segments=n_segments,
+        use_text=bool(cfg.news.get("enabled", True)),
     )
 
 
